@@ -366,7 +366,12 @@ def axis_error(R: np.ndarray, a_des: np.ndarray, axis_local=(0.0, 0.0, 1.0)) -> 
     a = R @ np.asarray(axis_local, float)
     c = np.cross(a, a_des)
     s = np.linalg.norm(c)
-    th = np.arctan2(s, float(a @ a_des))
+    cosine = float(a @ a_des)
+    if cosine < 0 and s < 1e-6:
+        # Cancel the opposed axes before multiplying so roundoff is relative to the tilt.
+        c = np.cross(a, a_des + a)
+        s = np.linalg.norm(c)
+    th = np.arctan2(s, cosine)
     if s < 1e-15:
         return np.zeros(3) if th < 1.0 else perp_basis(a)[:, 0] * th
     return c / s * th

@@ -19,7 +19,8 @@ from sim.pairs import comparison_configs, plan_pair
 from sim.sim import build_case, prepare_case
 from sim.robot import (
     IKParams, ROBOTS, Robot, UR5E, apply_plant, gravity_artifact_path, load_gravity_artifact,
-    position_servo_map, scaled_sigma_min, solve_qdot, synthetic_frictionloss, task_rows,
+    Target, orientation_params, perp_basis, position_servo_map, scaled_sigma_min, solve_qdot,
+    synthetic_frictionloss, task_rows,
 )
 from sim.starts import NO_IK, NO_PAIR, STATIC_UNHOLDABLE, StartProblem, StartUnavailable
 from tools.generate_gravity_artifacts import GRAVITY_MODELS
@@ -129,6 +130,22 @@ class StartTests(unittest.TestCase):
             if angle > 0:
                 corrected = Rotation.from_rotvec(e).apply(frame @ target.axis_local)
                 np.testing.assert_allclose(corrected, pointing, atol=1e-12)
+
+    def test_axis5_pic_moment_has_no_axial_component_near_pi(self):
+        desired = np.array([3.0, -5.0, 7.0]) / np.sqrt(83.0)
+        target = Target("axis5", a_des=desired)
+        orient = orientation_params(None, None, {"orientation": "axis5"})
+        opposed = Rotation.align_vectors([-desired], [target.axis_local])[0].as_matrix()
+        phi = np.pi / 8
+        direction = perp_basis(desired) @ [np.cos(phi), np.sin(phi)]
+        for gap in (0.0, 1.1e-15, 1e-10):
+            with self.subTest(gap=gap):
+                R = Rotation.from_rotvec(gap * direction).as_matrix() @ opposed
+                axis = R @ target.axis_local
+                error, basis = target.tilt(R)
+                torque = orient.torque(np.zeros(3), error, basis)
+                self.assertAlmostEqual(np.linalg.norm(error), np.pi - gap, places=13)
+                self.assertLess(abs(torque @ axis), 1e-9)
 
     def test_replay_validates_saved_state_without_ik(self):
         cfg = start_config(load_config("configs/worm_axis5_pic.yaml", ["sim.n_starts=1"]), 2, 1)
