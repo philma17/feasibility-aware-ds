@@ -119,6 +119,56 @@ exit code 1 after writing its tables.
 Run the start and replay regression tests with
 `python -B -m unittest discover -s tests -p test_starts.py`.
 
+## Reduced torque limits
+
+`plant.torque_limit_mode` defaults to `uniform` and keeps
+`torque_limit_scale × nominal torque`. PIC applies that vector directly when
+clipping is enabled. The native FR3 servo also enforces the MJCF joint
+`actuatorfrcrange`, so a uniform factor above 1 raises the PIC cap while
+the FR3 servo remains capped at nominal torque.
+
+`headroom` loads a gravity reference for the configured robot and lock
+angles. It sets each joint cap to
+`hold + headroom_k × (nominal − hold)`, where
+`hold = (1 + headroom_margin) × max |gravity torque|`. The defaults in
+headroom mode are `headroom_k: 1.0` and `headroom_margin: 0.05`.
+Use `torque_limit_scale: 1.0`, nominal mass, gravity and center of mass,
+and enabled torque limits. A holding requirement at or above the nominal
+torque is a configuration error. The [gravity references and measurements](configs/headroom/README.md)
+give the supported lock angles and the offline generation command.
+
+An example override for `configs/worm_axis5_pic.yaml` uses the existing Plant defaults.
+
+```yaml
+plant:
+  torque_limit_mode: headroom
+  headroom_k: 0.25
+  headroom_margin: 0.05
+```
+
+Run any of the five settings on the same saved start with the existing
+`--set` option.
+
+```bash
+for k in 1 0.5 0.25 0.1 0.05; do
+  python -B main.py configs/worm_axis5_pic.yaml \
+    --set "plant={torque_limit_mode: headroom, headroom_k: ${k}, headroom_margin: 0.05}" \
+    --start-list results/verified-starts/batch/starts.json --start-id start_001 \
+    --output "results/headroom-fr3-k${k}"
+done
+```
+
+Once a start pose has been selected or loaded, the same test compares its
+gravity demand against each joint cap with friction excluded. A failed
+test records `initialization_status: statisch nicht haltbar` and
+`failure_stage: static_hold`. The selected ID and joint angles are saved,
+and no rollout is generated. The smoke tests exercise this status,
+the headroom configuration errors, the uniform replay and 5 s of holding.
+
+```bash
+python -B -m unittest discover -s tests -p test_starts.py -k HeadroomSmokeTests
+```
+
 ## Paired comparisons
 
 Set the top-level `pairing` block for a fresh batch. Omit it or set it to

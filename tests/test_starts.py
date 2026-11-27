@@ -10,14 +10,19 @@ import mujoco
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from experiment import load_config
+from evaluation.aggregate import summarize_run
+from experiment import load_config, run_single
 from main import main
 from sim.batch import start_config
-from sim.controllers import servo
+from sim.controllers import pic, servo
 from sim.pairs import comparison_configs, plan_pair
 from sim.sim import build_case, prepare_case
-from sim.robot import IKParams, ROBOTS, Robot, UR5E, scaled_sigma_min, solve_qdot, task_rows
-from sim.starts import NO_IK, NO_PAIR, StartUnavailable
+from sim.robot import (
+    IKParams, ROBOTS, Robot, UR5E, gravity_artifact_path, load_gravity_artifact, position_servo_map,
+    scaled_sigma_min, solve_qdot, task_rows,
+)
+from sim.starts import NO_IK, NO_PAIR, STATIC_UNHOLDABLE, StartProblem, StartUnavailable
+from tools.generate_fr3_variants import GRAVITY_MODELS
 
 
 class StartTests(unittest.TestCase):
@@ -195,3 +200,100 @@ class StartTests(unittest.TestCase):
         self.assertTrue(saturated.any())
         np.testing.assert_allclose(result["traj"]["tau_applied"][0], np.clip(command, -limit, limit))
         np.testing.assert_array_equal(result["force_sat_steps_per_joint"], saturated)
+
+
+class HeadroomSmokeTests(unittest.TestCase):
+    def test_smoke_uniform_start_001_replay_is_bitidentical(self):
+        cfg = start_config(load_config("configs/worm_axis5_pic.yaml", ["sim.T_max=0.004"]), 2, 1)
+        case = build_case(cfg)
+        row = case.starts.record(case.q_start)
+        self.assertEqual(row["start_id"], "start_001")
+        with TemporaryDirectory() as tmp:
+            implicit, explicit = Path(tmp) / "implicit", Path(tmp) / "explicit"
+            self.assertEqual(run_single(cfg, implicit, start_row=row), 0)
+            cfg["plant"]["torque_limit_mode"] = "uniform"
+            self.assertEqual(run_single(cfg, explicit, start_row=row), 0)
+            self.assertEqual((implicit / "traj.npz").read_bytes(), (explicit / "traj.npz").read_bytes())
+
+    def test_smoke_headroom_holds_reference_and_worst_pose(self):
+        for name, locks in GRAVITY_MODELS.items():
+            robot = Robot(ROBOTS[name], fixed_joints_rad=locks)
+            artifact, _ = load_gravity_artifact(robot)
+            limiting_joint = np.argmax(np.asarray(artifact["worst_Nm"]) / artifact["nominal_Nm"])
+            poses = {"q_ref": robot.reference_posture().tolist(),
+                     "worst": artifact["worst_q_rad"][limiting_joint]}
+            for label, q in poses.items():
+                with self.subTest(robot=name, pose=label):
+                    cfg = load_config("configs/worm_axis5_pic.yaml")
+                    cfg["robot"] = name
+                    cfg["task"].update(orientation="none", q_start_rad=q, q_start_robot=name)
+                    if locks is not None:
+                        cfg["task"]["fixed_joints_rad"] = locks
+                    cfg["sim"].update(T_max=5.0, start_criterion="nearest_ref")
+                    cfg["plant"].update(torque_limit_mode="headroom", headroom_k=0.0,
+                                        headroom_margin=0.05, friction_enabled=False)
+                    cfg["pic"].update(use_f=False, gravity_comp="plant")
+                    cfg["pic"]["null_space"]["enabled"] = False
+                    case = build_case(cfg)
+                    self.assertTrue(StartProblem(case, label).valid_candidate(case.q_start))
+                    sv = position_servo_map(case.robot)
+                    np.testing.assert_array_equal(sv.force_hi, case.tau_limit)
+                    np.testing.assert_array_equal(sv.force_lo, -case.tau_limit)
+                    result = pic.run(case, compute_tracking=False)
+                    np.testing.assert_array_equal(result["traj"]["tau_limit"], case.tau_limit)
+                    p = result["traj"]["P"]
+                    drift_mm = 1000.0 * np.linalg.norm(p - p[0], axis=1).max()
+                    torque = result["torque"]
+                    any_sat = torque["n_clip_steps"] / result["n_steps"]
+                    max_joint_sat = max(torque["n_clip_per_joint"]) / result["n_steps"]
+                    print(f"SMOKE hold {name} {label}: drift_mm={drift_mm:.9g}, "
+                          f"any_sat={any_sat:.6g}, max_joint_sat={max_joint_sat:.6g}", flush=True)
+                    self.assertTrue(result["finite"])
+                    self.assertLess(drift_mm, 1.0)
+
+    def test_smoke_static_start_status_preserves_selected_pose(self):
+        cfg = start_config(load_config("configs/worm_axis5_pic.yaml", ["sim.T_max=0.004"]), 2, 1)
+        nominal = build_case(cfg)
+        row = nominal.starts.record(nominal.q_start)
+        cfg["plant"]["torque_limit_scale"] = 0.001
+        with TemporaryDirectory() as tmp:
+            for label, saved in (("selected", None), ("replayed", row)):
+                with self.subTest(start=label):
+                    output = Path(tmp) / label
+                    self.assertEqual(run_single(cfg, output, start_row=saved), 1)
+                    manifest = json.loads((output / "manifest.json").read_text())
+                    rejected = json.loads((output / "starts.json").read_text())[0]
+                    self.assertEqual(manifest["initialization_status"], STATIC_UNHOLDABLE)
+                    self.assertEqual(manifest["failure_stage"], "static_hold")
+                    self.assertEqual(rejected["start_id"], row["start_id"])
+                    self.assertEqual(rejected["q_start_rad"], row["q_start_rad"])
+                    self.assertFalse((output / "traj.npz").exists())
+                    summary = summarize_run(row["start_id"], output, {})
+                    self.assertEqual(summary["initialization_status"], STATIC_UNHOLDABLE)
+                    self.assertIsNone(summary["goal_failure"])
+            cfg["plant"]["torque_limit_scale"] = 1.0
+            np.testing.assert_array_equal(build_case(cfg, start_row=rejected).q_start, nominal.q_start)
+
+    def test_smoke_rejects_incompatible_headroom_limits_before_rollout(self):
+        for changes, message in (
+            ({"headroom_margin": 2.0}, "at or above nominal torque"),
+            ({"torque_limit_scale": 0.5}, "torque_limit_scale=1"),
+        ):
+            with self.subTest(plant=changes):
+                cfg = load_config("configs/worm_axis5_pic.yaml")
+                cfg["plant"].update(torque_limit_mode="headroom", **changes)
+                with self.assertRaisesRegex(ValueError, message):
+                    prepare_case(cfg)
+        cfg = load_config("configs/worm_axis5_pic.yaml", ["robot=FR3_fixed_J6"])
+        cfg["plant"]["torque_limit_mode"] = "headroom"
+        with self.assertRaisesRegex(ValueError, "MJCF or lock angles"):
+            prepare_case(cfg)
+
+        envelope = json.loads(gravity_artifact_path("FR3").read_text())
+        envelope["data"]["worst_Nm"][0] += 1.0
+        with TemporaryDirectory() as tmp:
+            changed = Path(tmp) / "FR3.json"
+            changed.write_text(json.dumps(envelope))
+            with patch("sim.robot.gravity_artifact_path", return_value=changed):
+                with self.assertRaisesRegex(ValueError, "artifact hash mismatch"):
+                    load_gravity_artifact(Robot(ROBOTS["FR3"]))
