@@ -7,7 +7,11 @@ from .starts import NO_IK, StartProblem, StartUnavailable
 
 
 def pairing_settings(pairing):
-    fields = {"posture": {"min_sigma_gap"}, "lock": {"fixed_joints_rad"}, "robot": set()}
+    fields = {
+        "posture": {"min_sigma_gap", "min_sigma_drop_fraction", "max_sigma_min", "extra_ik_starts"},
+        "lock": {"fixed_joints_rad"},
+        "robot": set(),
+    }
     mode = pairing.get("mode") if isinstance(pairing, dict) else None
     if mode not in tuple(fields):
         raise ValueError("pairing.mode must be posture, lock or robot")
@@ -15,10 +19,27 @@ def pairing_settings(pairing):
     if unknown:
         raise ValueError(f"Unknown pairing fields for {mode}: {sorted(unknown)}")
     if mode == "posture":
-        gap = pairing.get("min_sigma_gap", 0.001)
-        if type(gap) not in (int, float) or not (np.isfinite(gap) and gap > 0):
+        relative = pairing.get("min_sigma_drop_fraction")
+        ceiling = pairing.get("max_sigma_min")
+        for key, value, upper in (("min_sigma_drop_fraction", relative, 1.0),
+                                  ("max_sigma_min", ceiling, np.inf)):
+            if value is not None and (type(value) not in (int, float)
+                                      or not np.isfinite(value) or not 0 <= value <= upper):
+                raise ValueError(f"Invalid pairing.{key}: {value!r}")
+        default_gap = 0.001 if relative is None and ceiling is None else None
+        gap = pairing.get("min_sigma_gap", default_gap)
+        if (gap is not None or default_gap is not None) and (
+            type(gap) not in (int, float) or not np.isfinite(gap) or gap <= 0
+        ):
             raise ValueError("pairing.min_sigma_gap must be finite and positive")
-        return mode, None, gap
+        extra = pairing.get("extra_ik_starts", 0)
+        if type(extra) is not int or extra < 0:
+            raise ValueError("pairing.extra_ik_starts must be a nonnegative integer")
+        posture = {"min_sigma_gap": gap}
+        for key in ("min_sigma_drop_fraction", "max_sigma_min", "extra_ik_starts"):
+            if key in pairing:
+                posture[key] = pairing[key]
+        return mode, None, posture
     locks = pairing.get("fixed_joints_rad")
     if mode == "lock":
         if not isinstance(locks, dict) or len(locks) != 1:
@@ -50,7 +71,7 @@ def comparison_configs(cfg, comparison, lock=None):
     return {"free": cfg, "locked": locked}
 
 
-def plan_pair(configs, start_id, comparison, sigma_gap):
+def plan_pair(configs, start_id, comparison, posture):
     problems = {
         member: StartProblem(prepare_case(cfg), start_id)
         for member, cfg in configs.items() if member != "lower_sigma"
@@ -65,17 +86,21 @@ def plan_pair(configs, start_id, comparison, sigma_gap):
     elif comparison == "posture":
         nominal = problems["nominal"]
         try:
-            result = nominal.solve()
+            result = nominal.solve(extra_starts=posture.get("extra_ik_starts", 0))
             rows = {
                 "nominal": nominal.record(result.q),
-                "lower_sigma": nominal.lower_sigma(result, sigma_gap),
+                "lower_sigma": nominal.lower_sigma(
+                    result, posture["min_sigma_gap"],
+                    min_sigma_drop_fraction=posture.get("min_sigma_drop_fraction"),
+                    max_sigma_min=posture.get("max_sigma_min"),
+                ),
             }
         except StartUnavailable as exc:
             rows = dict.fromkeys(configs, exc.row)
         nominal_sigma = rows["nominal"].get("sigma_min_start")
         lower_sigma = rows["lower_sigma"].get("sigma_min_start")
         for row in rows.values():
-            row.update(min_sigma_gap=sigma_gap, nominal_sigma_min=nominal_sigma, lower_sigma_min=lower_sigma)
+            row.update(posture, nominal_sigma_min=nominal_sigma, lower_sigma_min=lower_sigma)
             if nominal_sigma is not None and nominal.orientation in ("damped", "hold"):
                 row["orientation_gain_q_rad"] = rows["nominal"]["q_start_rad"]
     else:

@@ -143,13 +143,13 @@ def record_setup_error(output, row, cfg, exc):
 
 def run_batch(cfg, output, count, run_single, *, hashes, command_line, saved_rows=None, hash_inputs=None):
     """Keep failed and unattempted starts in the same plan and final table."""
-    comparison = lock = sigma_gap = None
+    comparison = lock = posture = None
     configs = {None: cfg}
     pairing = cfg.get("pairing")
     if pairing is not None:
         if saved_rows is not None:
             raise ValueError("pairing requires a fresh batch")
-        comparison, lock, sigma_gap = pairing_settings(pairing)
+        comparison, lock, posture = pairing_settings(pairing)
         configs = comparison_configs(cfg, comparison, lock)
     if saved_rows is None:
         targets = plan_starts(cfg, count)
@@ -197,7 +197,7 @@ def run_batch(cfg, output, count, run_single, *, hashes, command_line, saved_row
         "ik_n_starts": cfg["sim"]["n_starts"] if saved_rows is None else 0,
     }
     if comparison:
-        report.update(comparison=comparison, sigma_gap=sigma_gap if comparison == "posture" else None,
+        report.update(comparison=comparison, sigma_gap=posture["min_sigma_gap"] if posture else None,
                       lock=lock)
     write_json(output / "batch.json", report)
     completed = False
@@ -209,7 +209,7 @@ def run_batch(cfg, output, count, run_single, *, hashes, command_line, saved_row
             start_id = group[0]["start_id"]
             print(f"Batch start {index + 1}/{count}: {start_id}", flush=True)
             try:
-                pair = plan_pair(variants, start_id, comparison, sigma_gap) if comparison else {}
+                pair = plan_pair(variants, start_id, comparison, posture) if comparison else {}
             except Exception as exc:
                 for row in group:
                     record_setup_error(output, row, cfg, exc)

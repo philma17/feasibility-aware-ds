@@ -561,6 +561,7 @@ def multistart_ik(
     *,
     ori_tol=None,
     valid_candidate=None,
+    extra_starts=0,
 ) -> IKResult:
     rng = np.random.default_rng(seed)
     q_ref = np.asarray(q_ref, float)
@@ -568,15 +569,19 @@ def multistart_ik(
     lo = np.where(robot.periodic, q_ref - np.pi, robot.q_min)
     hi = np.where(robot.periodic, q_ref + np.pi, robot.q_max)
     starts = [q_ref] + list(rng.uniform(lo, hi, size=(n_starts - 1, robot.n)))
-    starts = [np.where(free, s, q_ref) for s in starts]
-    sols = []
     ori_tol = tol_conv if ori_tol is None else ori_tol
     solver_tol = min(1e-9, tol_conv, ori_tol) if criterion == "closest_to_reference" else 1e-9
-    for s in starts:
-        q, pe, oe = ik_pose(robot, p_des, tgt, s, free=free, tol=solver_tol)
-        sols.append((q, pe, oe))
-    conv = [s for s in sols if s[1] < tol_conv and s[2] < ori_tol
-            and (valid_candidate is None or valid_candidate(s[0]))]
+
+    def solve_seeds(seeds):
+        for seed_q in seeds:
+            yield ik_pose(robot, p_des, tgt, np.where(free, seed_q, q_ref), free=free, tol=solver_tol)
+
+    def valid(solution):
+        q, pe, oe = solution
+        return pe < tol_conv and oe < ori_tol and (valid_candidate is None or valid_candidate(q))
+
+    sols = list(solve_seeds(starts))
+    conv = [s for s in sols if valid(s)]
     margin_ok = True
     if conv:
         if criterion == "closest_to_reference":
@@ -601,6 +606,10 @@ def multistart_ik(
     res.margin_pct = float(robot.limit_margin_pct(best[0]).min())
     res.margin_ok = margin_ok
     res.solutions = [s[0].copy() for s in conv]
+    if res.converged and extra_starts:
+        # Continue the same seed stream after selecting the nominal posture.
+        extra = rng.uniform(lo, hi, size=(extra_starts, robot.n))
+        res.solutions.extend(s[0].copy() for s in solve_seeds(extra) if valid(s))
     return res
 
 

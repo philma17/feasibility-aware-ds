@@ -159,26 +159,30 @@ class StartProblem:
                 raise ValueError(f"Start violates prescribed angle for {joint}")
         return result
 
-    def solve(self, also_valid=None):
+    def solve(self, also_valid=None, *, extra_starts=0):
         s = self.sp
         def valid(q):
             return self.valid_candidate(q) and (also_valid is None or also_valid(q))
 
         result = multistart_ik(self.robot, self.p0, self.target, self.q_ref, s.n_starts,
                                self.seed, "closest_to_reference", tol_conv=s.start_position_tol_m,
-                               ori_tol=s.start_orientation_tol_rad, valid_candidate=valid)
+                               ori_tol=s.start_orientation_tol_rad, valid_candidate=valid,
+                               extra_starts=extra_starts)
         if not result.converged:
             raise StartUnavailable(self.record(status=NO_IK))
         result.sigma_min = self.measure(result.q)[-1]
         return result
 
-    def lower_sigma(self, result, gap):
-        """Stable choice among the same validated candidates, in measured task units."""
+    def lower_sigma(self, result, gap, *, min_sigma_drop_fraction=None, max_sigma_min=None):
+        """Select the lowest measured candidate before applying the configured thresholds."""
         distinct = [q for q in result.solutions if self.robot.distance_squared(q, result.q) > 1e-16]
         if not distinct:
             return self.record(status=NO_PAIR)
         best = min(distinct, key=lambda q: self.measure(q)[-1])
         sigma = self.measure(best)[-1]
-        if result.sigma_min - sigma >= gap:
+        drop = result.sigma_min - sigma
+        if (drop > 0 and (gap is None or drop >= gap)
+                and (min_sigma_drop_fraction is None or drop >= min_sigma_drop_fraction * result.sigma_min)
+                and (max_sigma_min is None or sigma <= max_sigma_min)):
             return self.record(best)
         return {**self.record(status=NO_PAIR), "lowest_distinct_candidate_sigma_min": sigma}

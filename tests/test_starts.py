@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import mujoco
 import numpy as np
+import yaml
 from scipy.spatial.transform import Rotation
 
 from evaluation.aggregate import summarize_run
@@ -217,6 +218,46 @@ class StartTests(unittest.TestCase):
         self.assertTrue(saturated.any())
         np.testing.assert_allclose(result["traj"]["tau_applied"][0], np.clip(command, -limit, limit))
         np.testing.assert_array_equal(result["force_sat_steps_per_joint"], saturated)
+
+
+class PosturePairSmokeTests(unittest.TestCase):
+    def test_smoke_alternative_budget_preserves_nominal_q0_and_reports_a_rejected_pair(self):
+        cfg = load_config("configs/worm_axis5_pic.yaml", ["sim.n_starts=1", "sim.T_max=0.004"])
+        # Smoke-test values, not experimental acceptance thresholds.
+        acceptance = {"mode": "posture", "min_sigma_drop_fraction": 0.1, "max_sigma_min": 0.06}
+        cases = (
+            ("baseline", {"mode": "posture"}, 1),
+            ("accepted", {**acceptance, "extra_ik_starts": 31}, 0),
+            ("rejected_absolute", {**acceptance, "extra_ik_starts": 31, "max_sigma_min": 0.001}, 1),
+            ("rejected_relative", {**acceptance, "extra_ik_starts": 31, "min_sigma_drop_fraction": 0.9}, 1),
+        )
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rows = {}
+            q0 = {}
+            for label, pairing, code in cases:
+                with self.subTest(label=label):
+                    config, output = root / f"{label}.yaml", root / label
+                    config.write_text(yaml.safe_dump({**cfg, "pairing": pairing}))
+                    self.assertEqual(main([str(config), "--runs", "1", "--output", str(output)]), code)
+                    rows[label] = json.loads((output / "starts.json").read_text())
+                    with np.load(output / "start_000/nominal/traj.npz") as tr:
+                        q0[label] = tr["Q"][0]
+                    np.testing.assert_array_equal(q0[label], rows[label][0]["q_start_rad"])
+            self.assertEqual(rows["baseline"][1]["status"], NO_PAIR)
+            nominal, alternative = rows["accepted"]
+            self.assertEqual(alternative["status"], "valid")
+            self.assertEqual(nominal["tcp_start_m"], alternative["tcp_start_m"])
+            self.assertNotEqual(nominal["q_start_rad"], alternative["q_start_rad"])
+            self.assertLess(alternative["sigma_min_start"], 0.06)
+            self.assertLess(alternative["sigma_min_start"], 0.9 * nominal["sigma_min_start"])
+            np.testing.assert_array_equal(q0["accepted"], q0["baseline"])
+            for label in ("rejected_absolute", "rejected_relative"):
+                rejected = rows[label][1]
+                self.assertEqual(rejected["status"], NO_PAIR)
+                self.assertEqual(rejected["lowest_distinct_candidate_sigma_min"], alternative["sigma_min_start"])
+                self.assertFalse((root / label / "start_000/lower_sigma/traj.npz").exists())
+                np.testing.assert_array_equal(q0[label], q0["baseline"])
 
 
 class PerturbationSmokeTests(unittest.TestCase):

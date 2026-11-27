@@ -287,10 +287,16 @@ member's resolved YAML can be used directly for replay.
 
 - **Posture.** Both rollouts use one target, placement, task, velocity and
   rollout config. The second posture minimizes the task's smallest singular
-  value among distinct valid candidates. Its absolute drop must meet
-  `pairing.min_sigma_gap` (default 0.001). Both measured values are recorded. If the
-  search yields only a nominal member, it can run and the missing partner
-  is recorded explicitly. For PIC hold/damped pairs the nominal posture
+  value among distinct valid candidates and must be strictly below the nominal
+  value. Optional `pairing.min_sigma_drop_fraction` sets a minimum fractional drop
+  from the nominal value. Optional `pairing.max_sigma_min` caps the candidate value
+  in scaled task units. All configured thresholds must pass. The legacy
+  `pairing.min_sigma_gap` is an absolute drop and defaults to 0.001 when neither
+  new threshold is supplied. `sim.n_starts` fixes the nominal search budget.
+  Optional `pairing.extra_ik_starts` continues the same seed stream for the
+  alternative only. If the search yields only a nominal member, it can run and
+  the missing member's start record contains its status and, when available,
+  `lowest_distinct_candidate_sigma_min`. For PIC hold/damped pairs the nominal posture
   supplies the inertia-derived damping gain for both members. A relative
   decrease alone assigns no absolute singularity class.
 - **Prescribed lock.** The reduced FR3 model bakes the requested hinge angle
