@@ -139,7 +139,7 @@ and enabled torque limits. A base torque at or above the nominal
 torque is a configuration error. The [gravity references and measurements](configs/headroom/README.md)
 give the supported lock angles and the offline generation command.
 
-An example override for `configs/worm_axis5_pic.yaml` uses the existing Plant defaults.
+The run YAMLs declare the headroom defaults so each key can be overridden individually.
 
 ```yaml
 plant:
@@ -154,7 +154,8 @@ Run any of the five settings on the same saved start with the existing
 ```bash
 for k in 1 0.5 0.25 0.1 0.05; do
   python -B main.py configs/worm_axis5_pic.yaml \
-    --set "plant={torque_limit_mode: headroom, headroom_k: ${k}, headroom_margin: 0.05}" \
+    --set plant.torque_limit_mode=headroom \
+    --set "plant.headroom_k=${k}" --set plant.headroom_margin=0.05 \
     --start-list results/verified-starts/batch/starts.json --start-id start_001 \
     --output "results/headroom-fr3-k${k}"
 done

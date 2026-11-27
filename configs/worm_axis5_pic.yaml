@@ -57,6 +57,9 @@ plant:
   mass_scale: 1.0
   inertia_scale: 1.0
   torque_limit_scale: 1.0
+  torque_limit_mode: uniform
+  headroom_k: 1.0
+  headroom_margin: 0.05
   servo_enforce_torque_limit: true
   synthetic_friction: null
   com_shift: null
