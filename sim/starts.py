@@ -2,12 +2,11 @@
 from __future__ import annotations
 
 from hashlib import sha256
-from pathlib import Path
 
 import mujoco
 import numpy as np
 
-from .robot import FR3, MENAGERIE_DIR, IKResult, multistart_ik, scaled_sigma_min, servo_task_rows
+from .robot import FR3, IKResult, mjcf_sha256, multistart_ik, scaled_sigma_min, servo_task_rows
 
 NO_IK = "keine gültige IK-Lösung gefunden"
 NO_PAIR = "kein ausreichend verschiedenes gültiges Paar gefunden"
@@ -40,12 +39,10 @@ class StartProblem:
                         .generate_state(1)[0])
         spec, emb = robot.spec, case.emb
         tcp = robot.model.site(spec.site)
-        contact_enabled = not robot.model.opt.disableflags & int(mujoco.mjtDisableBit.mjDSBL_CONTACT)
-        self.check_contacts = bool(contact_enabled and
-                                   (robot.model.npair or np.any(robot.model.geom_contype)))
+        self.check_contacts = robot.contact_check_available
         self.compatibility = {
             "robot": spec.name, "mjcf": spec.mjcf,
-            "mjcf_sha256": sha256((Path(MENAGERIE_DIR) / spec.mjcf).read_bytes()).hexdigest(),
+            "mjcf_sha256": mjcf_sha256(spec.mjcf),
             "joint_names": list(spec.joints), "q_min_rad": robot.q_min.tolist(),
             "q_max_rad": robot.q_max.tolist(), "fixed_joints_rad": dict(spec.fixed_joints),
             "tcp_site": spec.site, "tcp_body": robot.model.body(robot.site_body).name,
@@ -71,7 +68,7 @@ class StartProblem:
         p, _ = self.robot.fk(q)
         if self.check_contacts:
             mujoco.mj_forward(self.robot.model, self.robot.data)
-            if self.robot.data.ncon:
+            if self.robot.has_contact(self.robot.data):
                 return False
         level = self.scenario["obstacle_level"]
         if level is None:

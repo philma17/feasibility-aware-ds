@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 from dataclasses import dataclass, field, replace
+from hashlib import sha256
+import json
 from pathlib import Path
 import mujoco
 import numpy as np
@@ -182,6 +184,16 @@ class Robot:
     def valid_angles(self, q):
         return (q.shape == (self.n,) and np.isfinite(q).all()
                 and np.all(self.periodic | ((q >= self.q_min) & (q <= self.q_max))))
+
+    @property
+    def contact_check_available(self):
+        m = self.model
+        enabled = not m.opt.disableflags & int(mujoco.mjtDisableBit.mjDSBL_CONTACT)
+        return bool(enabled and (m.npair or np.any(m.geom_contype)))
+
+    def has_contact(self, data):
+        """Apply the start contact rule to data after mj_forward."""
+        return self.contact_check_available and data.ncon > 0
 
     def full_angles(self, q):
         order = FR3.joints if self.spec.family == "FR3" else self.spec.joints
@@ -656,6 +668,33 @@ def gravity_torque(robot, q, *, data=None) -> np.ndarray:
     # Fresh data has zero velocity, so qfrc_bias contains no Coriolis contribution.
     mujoco.mj_forward(robot.model, d)
     return d.qfrc_bias[robot.dadr].copy()
+
+
+def mjcf_sha256(filename):
+    return sha256((Path(MENAGERIE_DIR) / filename).read_bytes()).hexdigest()
+
+
+def gravity_model_identity(robot):
+    spec = robot.spec
+    return {
+        "robot": spec.name,
+        "mjcf": spec.mjcf,
+        "mjcf_sha256": mjcf_sha256(spec.mjcf),
+        "lock_source_mjcf_sha256": mjcf_sha256(FR3.mjcf) if spec.fixed_joints else None,
+        "fixed_joints_rad": dict(spec.fixed_joints),
+        "joint_names": list(spec.joints),
+        "q_min_rad": robot.q_min.tolist(),
+        "q_max_rad": robot.q_max.tolist(),
+        "gravity_m_s2": robot.model.opt.gravity.tolist(),
+    }
+
+
+def gravity_artifact_path(robot_name):
+    return Path(MENAGERIE_DIR).parent / "configs" / "headroom" / f"{robot_name}.json"
+
+
+def gravity_artifact_digest(payload):
+    return sha256(json.dumps(payload, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
 PLANT_DEFAULTS = {
