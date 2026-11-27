@@ -18,8 +18,8 @@ from sim.controllers import pic, servo
 from sim.pairs import comparison_configs, plan_pair
 from sim.sim import build_case, prepare_case
 from sim.robot import (
-    IKParams, ROBOTS, Robot, UR5E, gravity_artifact_path, load_gravity_artifact, position_servo_map,
-    scaled_sigma_min, solve_qdot, task_rows,
+    IKParams, ROBOTS, Robot, UR5E, apply_plant, gravity_artifact_path, load_gravity_artifact,
+    position_servo_map, scaled_sigma_min, solve_qdot, synthetic_frictionloss, task_rows,
 )
 from sim.starts import NO_IK, NO_PAIR, STATIC_UNHOLDABLE, StartProblem, StartUnavailable
 from tools.generate_fr3_variants import GRAVITY_MODELS
@@ -203,17 +203,38 @@ class StartTests(unittest.TestCase):
 
 
 class HeadroomSmokeTests(unittest.TestCase):
-    def test_smoke_uniform_start_001_replay_is_bitidentical(self):
+    def test_smoke_headroom_k1_start_001_matches_uniform(self):
         cfg = start_config(load_config("configs/worm_axis5_pic.yaml", ["sim.T_max=0.004"]), 2, 1)
         case = build_case(cfg)
         row = case.starts.record(case.q_start)
         self.assertEqual(row["start_id"], "start_001")
         with TemporaryDirectory() as tmp:
-            implicit, explicit = Path(tmp) / "implicit", Path(tmp) / "explicit"
-            self.assertEqual(run_single(cfg, implicit, start_row=row), 0)
-            cfg["plant"]["torque_limit_mode"] = "uniform"
-            self.assertEqual(run_single(cfg, explicit, start_row=row), 0)
-            self.assertEqual((implicit / "traj.npz").read_bytes(), (explicit / "traj.npz").read_bytes())
+            uniform, headroom = Path(tmp) / "uniform", Path(tmp) / "headroom"
+            self.assertEqual(run_single(cfg, uniform, start_row=row), 0)
+            cfg["plant"].update(torque_limit_mode="headroom", headroom_k=1.0)
+            self.assertEqual(run_single(cfg, headroom, start_row=row), 0)
+            self.assertEqual((uniform / "traj.npz").read_bytes(), (headroom / "traj.npz").read_bytes())
+
+    def test_smoke_headroom_uses_effective_frictionloss(self):
+        name = "FR3_fixed_J3"
+        for synthetic, enabled in ((None, True), ("absolute", True), ("absolute", False)):
+            with self.subTest(synthetic=synthetic, enabled=enabled):
+                robot = Robot(ROBOTS[name])
+                expected = robot.model.dof_frictionloss[robot.dadr].copy()
+                if synthetic:
+                    robot.model.dof_frictionloss[:] = 0.0
+                    expected = synthetic_frictionloss(name, synthetic)
+                expected *= 0.25 if enabled else 0.0
+                artifact, _ = load_gravity_artifact(robot)
+                report = apply_plant(robot, {
+                    "torque_limit_mode": "headroom", "headroom_k": 0.0, "headroom_margin": 0.05,
+                    "dof_frictionloss_scale": 0.25, "friction_enabled": enabled,
+                    "synthetic_friction": synthetic,
+                })
+                np.testing.assert_array_equal(report["applied"]["dof_frictionloss_Nm"], expected)
+                base = 1.05 * np.asarray(artifact["worst_Nm"]) + expected
+                np.testing.assert_array_equal(report["headroom"]["base_torque_Nm"], base)
+                np.testing.assert_array_equal(report["applied"]["torque_limit_Nm"], base)
 
     def test_smoke_headroom_holds_reference_and_worst_pose(self):
         for name, locks in GRAVITY_MODELS.items():
@@ -231,7 +252,7 @@ class HeadroomSmokeTests(unittest.TestCase):
                         cfg["task"]["fixed_joints_rad"] = locks
                     cfg["sim"].update(T_max=5.0, start_criterion="nearest_ref")
                     cfg["plant"].update(torque_limit_mode="headroom", headroom_k=0.0,
-                                        headroom_margin=0.05, friction_enabled=False)
+                                        headroom_margin=0.05)
                     cfg["pic"].update(use_f=False, gravity_comp="plant")
                     cfg["pic"]["null_space"]["enabled"] = False
                     case = build_case(cfg)
@@ -277,6 +298,7 @@ class HeadroomSmokeTests(unittest.TestCase):
     def test_smoke_rejects_incompatible_headroom_limits_before_rollout(self):
         for changes, message in (
             ({"headroom_margin": 2.0}, "at or above nominal torque"),
+            ({"dof_frictionloss_scale": 100.0}, "base torque is at or above nominal torque"),
             ({"torque_limit_scale": 0.5}, "torque_limit_scale=1"),
         ):
             with self.subTest(plant=changes):

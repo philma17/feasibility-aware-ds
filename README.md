@@ -129,11 +129,13 @@ the FR3 servo remains capped at nominal torque.
 
 `headroom` loads a gravity reference for the configured robot and lock
 angles. It sets each joint cap to
-`hold + headroom_k × (nominal − hold)`, where
-`hold = (1 + headroom_margin) × max |gravity torque|`. The defaults in
+`base + headroom_k × (nominal − base)`, where
+`base = (1 + headroom_margin) × max |gravity torque| + frictionloss`.
+Use the plant's frictionloss after synthesis and scaling, with zero when
+friction is disabled. The defaults in
 headroom mode are `headroom_k: 1.0` and `headroom_margin: 0.05`.
 Use `torque_limit_scale: 1.0`, nominal mass, gravity and center of mass,
-and enabled torque limits. A holding requirement at or above the nominal
+and enabled torque limits. A base torque at or above the nominal
 torque is a configuration error. The [gravity references and measurements](configs/headroom/README.md)
 give the supported lock angles and the offline generation command.
 

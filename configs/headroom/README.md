@@ -125,9 +125,9 @@ printf '%s  %s\n' \
 ```
 
 For each hold, PIC used the effective plant gravity, `k=0`, 5% margin,
-zero initial joint velocity, and 5 s at 1 ms. DS drive, orientation
-control, null-space damping, and dry friction were disabled. The worst
-pose is the artifact pose of the joint with the highest observed
+zero initial joint velocity, and 5 s at 1 ms. Dry friction followed the
+plant defaults. DS drive, orientation control, and null-space damping
+were disabled. The worst pose is the artifact pose of the joint with the highest observed
 `|gravity torque| / nominal torque`. Drift is the maximum distance from
 the initial TCP. Saturation is the largest fraction of clipped control
 intervals on any joint. The fraction of intervals with any joint

@@ -803,42 +803,47 @@ def load_gravity_artifact(robot):
     return payload, envelope["sha256"]
 
 
-def _plant_torque_limit(robot, plant):
+def _plant_torque_limit(robot, plant, frictionloss):
     nominal = torque_limit(robot.spec.name, plant["torque_limit_scale"])
     if plant["torque_limit_mode"] == "uniform":
         return nominal, None
     artifact, digest = load_gravity_artifact(robot)
     hold = (1.0 + plant["headroom_margin"]) * np.asarray(artifact["worst_Nm"])
-    invalid = np.flatnonzero(hold >= nominal)
+    base = hold + frictionloss
+    invalid = np.flatnonzero(base >= nominal)
     if invalid.size:
-        details = ", ".join(f"{robot.spec.joints[j]} ({hold[j]:.6g} >= {nominal[j]:.6g} Nm)"
+        details = ", ".join(f"{robot.spec.joints[j]} ({base[j]:.6g} >= {nominal[j]:.6g} Nm)"
                             for j in invalid)
-        raise ValueError(f"Headroom holding torque is at or above nominal torque: {details}")
-    limits = hold + plant["headroom_k"] * (nominal - hold)
-    return limits, {"sha256": digest, "holding_torque_Nm": hold.tolist()}
+        raise ValueError(f"Headroom base torque is at or above nominal torque: {details}")
+    k = plant["headroom_k"]
+    limits = nominal if k == 1.0 else base + k * (nominal - base)
+    return limits, {"sha256": digest, "holding_torque_Nm": hold.tolist(),
+                    "base_torque_Nm": base.tolist()}
 
 
 def apply_plant(robot, plant: dict | None) -> dict:
     """Modify robot.model in memory; return the report. Call once per freshly built Robot."""
     p = resolve_plant(plant)
-    lim, headroom = _plant_torque_limit(robot, p)
-    requested = dict(p)
-    if headroom is None:
-        for key in HEADROOM_DEFAULTS.keys() - (plant or {}).keys():
-            del requested[key]
     m = robot.model
     nominal = {"gravity": m.opt.gravity.copy()}
+    frictionloss = m.dof_frictionloss.copy()
     syn = None
-    if np.all(m.dof_frictionloss[robot.dadr] == 0.0):
+    if np.all(frictionloss[robot.dadr] == 0.0):
         syn = p["synthetic_friction"] or "none"
         if syn != "none":
-            m.dof_frictionloss[robot.dadr] = synthetic_frictionloss(robot.spec.name, syn)
+            frictionloss[robot.dadr] = synthetic_frictionloss(robot.spec.name, syn)
     elif p["synthetic_friction"] not in (None, "none"):
         raise ValueError(
             f"{robot.spec.name} MJCF already has joint friction; synthetic_friction would overwrite a real model value"
         )
     eff_friction_scale = p["dof_frictionloss_scale"] if p["friction_enabled"] else 0.0
-    m.dof_frictionloss[:] *= eff_friction_scale
+    frictionloss *= eff_friction_scale
+    lim, headroom = _plant_torque_limit(robot, p, frictionloss[robot.dadr])
+    requested = dict(p)
+    if headroom is None:
+        for key in HEADROOM_DEFAULTS.keys() - (plant or {}).keys():
+            del requested[key]
+    m.dof_frictionloss[:] = frictionloss
     m.dof_damping[:] *= p["dof_damping_scale"]
     m.opt.gravity[:] = m.opt.gravity * p["gravity_scale"]
     m.body_mass[:] *= p["mass_scale"]
