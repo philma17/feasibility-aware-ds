@@ -263,6 +263,64 @@ def tracking_metrics(
     return metrics, e, g
 
 
+def perturbation_metrics(tr, manifest):
+    """Compare the matched TCP control and both ideal references on their own windows."""
+    from sim.disturbance import pulse_interval
+
+    plan = manifest["perturbation"]
+    times = tr["t"]
+    k, end = pulse_interval(plan["pulse"], float(times[1] - times[0]), len(times) - 1)
+    position = tr["P"]
+    epsilon = plan["recovery_epsilon_m"]
+    paired_error = np.linalg.norm(position[k:] - tr["P_control"][k:], axis=1)
+    recovered = np.flatnonzero(paired_error[end - k:] <= epsilon)
+    intervals = slice(k, len(times) - 1)
+    saturated = tr.get("torque_saturated")
+    if saturated is None:
+        saturated = np.any(tr["tau_cmd"][:len(times) - 1] != tr["tau_applied"][:len(times) - 1], axis=1)
+    result = {
+        "pulse_start_s": float(times[k]),
+        "pulse_end_s": float(times[end]),
+        "pulse_amplitude_N": plan["amplitude_N"],
+        "recovery_window_end_s": float(times[-1]),
+        "recovery_epsilon_m": epsilon,
+        "recovery_max_deflection_m": float(paired_error.max()),
+        "recovery_time_s": float(times[end + recovered[0]] - times[end]) if len(recovered) else None,
+        "recovery_peak_applied_torque_Nm": float(np.abs(tr["tau_applied"][intervals]).max()),
+        "recovery_peak_qacc_rad_s2": float(np.abs(tr["qacc"][intervals]).max()),
+        "recovery_saturation_steps": int(saturated[intervals].sum()),
+        "recovery_saturation_fraction": float(saturated[intervals].mean()),
+        "barrier_exit_status": plan["barrier_status"],
+        "calibration": plan["calibration"],
+    }
+    axes = np.asarray(manifest["embedding"]["axes"])[:, :2]
+    actual = position[end:] @ axes
+    for label, reference in (("original_ideal", tr["P_ideal"][end:]),
+                             ("post_pulse_ideal", tr["P_ideal_post_pulse"])):
+        target = reference @ axes
+        result[f"{label}_mse_xy_m2"] = float(np.mean(np.sum((actual - target) ** 2, axis=1)))
+        result[f"{label}_dtw_xy_m"] = dtw_mean(actual, target)
+
+    box_m = tr["clearance_box_m"]
+    result.update(min_box_clearance_m=float(box_m.min()),
+                  domain_exit_duration_s=float(np.diff(times)[box_m[:-1] < 0].sum()),
+                  domain_exit_depth_m=float(max(0.0, -box_m.min())))
+    if "barrier_B_in_X" in tr:
+        outside = tr["barrier_B_in_X"] > 0
+        indices = np.flatnonzero(outside)
+        barrier_m = tr["clearance_barrier_m"]
+        green_m = np.minimum(box_m, barrier_m).min()
+        depth = -barrier_m[outside].min() if len(indices) else 0.0
+        result.update(
+            min_green_clearance_m=float(green_m) if np.isfinite(green_m) else None,
+            barrier_exit=bool(len(indices)),
+            barrier_exit_time_s=float(times[indices[0]]) if len(indices) else None,
+            barrier_exit_duration_s=float(np.diff(times)[outside[:-1]].sum()),
+            barrier_exit_depth_m=float(depth) if np.isfinite(depth) else None,
+        )
+    return result
+
+
 def summarize_trajectory(tr, cfg, manifest, tracking=None, *, window_radius_m=None):
     """Evaluate logged samples using the coordinates and limits recorded by the producer."""
     metrics = {}
@@ -348,6 +406,8 @@ def summarize_trajectory(tr, cfg, manifest, tracking=None, *, window_radius_m=No
         metrics["min_clearance_m"] = float(clearance.min())
     metrics.setdefault("min_clearance_m", None)
     metrics["clearance_status"] = inputs.get("clearance_status")
+    if "P_control" in tr:
+        metrics.update(perturbation_metrics(tr, manifest))
     return metrics
 
 

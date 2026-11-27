@@ -50,6 +50,17 @@ METRICS = (
     "peak_applied_torque_ratio",
     "torque_saturation_steps",
 )
+PULSE_METRICS = (
+    "pulse_start_s", "pulse_end_s", "pulse_amplitude_N", "recovery_window_end_s",
+    "recovery_epsilon_m", "recovery_max_deflection_m", "recovery_time_s",
+    "recovery_peak_applied_torque_Nm", "recovery_peak_qacc_rad_s2",
+    "recovery_saturation_steps", "recovery_saturation_fraction",
+    "original_ideal_mse_xy_m2", "original_ideal_dtw_xy_m",
+    "post_pulse_ideal_mse_xy_m2", "post_pulse_ideal_dtw_xy_m",
+    "domain_exit_time_s", "domain_exit_duration_s", "domain_exit_depth_m", "min_box_clearance_m",
+    "barrier_exit_time_s", "barrier_exit_duration_s", "barrier_exit_depth_m", "min_green_clearance_m",
+    "calibration_target_clearance_m", "calibration_achieved_clearance_m",
+)
 EVENTS = (
     "goal_failure",
     "tracking_failure",
@@ -326,6 +337,17 @@ def summarize_run(start_id, directory, evaluation, *, recompute=False, window_ra
     row["barrier_exit"] = scalar(metrics, "barrier_exit", notes, boolean=True)
     if row["barrier_exit"] is not None:
         row["barrier_exit_status"] = "evaluated"
+    if "perturbation" in manifest:
+        plan = manifest["perturbation"]
+        calibration = plan.get("calibration") or {}
+        for key in PULSE_METRICS:
+            if key.startswith("calibration_"):
+                row[key] = scalar(calibration, key.removeprefix("calibration_"), notes)
+            else:
+                row[key] = scalar(metrics, key, notes)
+        row.update(barrier_exit_status=plan["barrier_status"],
+                   calibration_region=calibration.get("region"),
+                   calibration_status=calibration.get("status"))
 
     if override is not None:
         row["t_reach_s"] = None
@@ -689,12 +711,19 @@ def aggregate(batch_dir, *, starts=None, evaluation=None, output=None, barrier_m
                 report = evaluate_run(row["run_dir"], barrier_model, row["start_id"])
             except (OSError, ValueError, KeyError, TypeError, RuntimeError, EOFError, BadZipFile) as exc:
                 report.update(status="unavailable", error=f"{type(exc).__name__}: {exc}")
+        elif "calibration_region" in row:
+            status = ("recorded_in_metrics" if row["barrier_exit"] is not None
+                      else "unavailable" if row["barrier_exit_status"] == "unavailable"
+                      else "not_evaluated")
+            report.update(status=status, box_exit=row["domain_exit"], barrier_exit=row["barrier_exit"])
+            row["sampled_barrier_exit"] = row["barrier_exit"]
         if row.get("member"):
             report.update(member=row["member"], pair_id=row.get("pair_id"))
         reports.append(report)
         if report["status"] == "evaluated":
             row["sampled_barrier_exit"] = report["paths"]["tcp"]["positive_samples_inside"] > 0
-    write_csv(path, FIELDS, rows)
+    pulse_fields = (*PULSE_METRICS, "calibration_region", "calibration_status")
+    write_csv(path, (*FIELDS, *pulse_fields) if any("calibration_region" in row for row in rows) else FIELDS, rows)
     path.with_name("barrier.json").write_text(
         json.dumps({"runs": reports}, indent=2, allow_nan=False) + "\n", encoding="utf-8"
     )

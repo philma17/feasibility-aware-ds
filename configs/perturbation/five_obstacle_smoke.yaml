@@ -1,0 +1,42 @@
+# Short green-region calibration with the local Five Obstacle Barrier checkpoint.
+model: 2D_Shapes/Five_Obstacle_DS
+model_catalog: configs/models.yaml
+controller: pic
+robot: FR3
+time_rate: 1.0
+sim:
+  dt: 0.001
+  T_max: 0.2
+  seed: 0
+  success_frac: 0.01
+  start_criterion: closest_to_reference
+  ik: {eps: 0.02, lam_max: 0.05, k_null: 0.0}
+task:
+  mode: pos
+  center: [0.5, 0.0, 0.5]
+  L_m: 0.1
+  anchor: [0.0, 0.0]
+  plane: {e1: [1, 0, 0], e2: [0, 1, 0]}
+  start: demo_mean
+pic:
+  decomposition: none
+  lambda: [1600, 1600, 1600]
+  s_max: 10.0
+  s0: 5.0
+  delta_s_frac: 0.1
+  delta_z: 0.01
+  eta: 1.0e-6
+  step: quintic
+  null_space: {enabled: true, d_q: 5.0}
+  torque_limit: {clip: true}
+  gravity_comp: nominal
+  use_f: true
+  joint_friction_feedforward: {enabled: false}
+disturbance: {enabled: false, pulses: []}
+perturbation:
+  enabled: true
+  trigger: {time_s: 0.04}
+  direction: {mode: world, vector: [0, 1, 0]}
+  duration_s: 0.08
+  recovery_epsilon_m: 0.001
+  calibration: {region: green, min_clearance_m: 0.001, max_amplitude_N: 400, amplitude_tolerance_N: 0.25}

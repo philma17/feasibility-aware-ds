@@ -19,7 +19,7 @@ from evaluation.metrics import UnsafeSet
 from evaluation.run_artifacts import read_trajectory
 from evaluation.barrier import (
     barrier_values, domain_box, evaluate_run, file_sha256, model_to_world,
-    recorded_model_hashes, resolve_barrier_model, saved_model_inputs, world_to_model,
+    recorded_model_hashes, resolve_barrier_model, saved_model_inputs,
 )
 from evaluation.aggregate import EVENTS, event_value
 
@@ -293,7 +293,7 @@ def plot_trajectory(run_dir, barrier_model=None):
 
 def post_pulse_ideal_rollout(run):
     """Plot-only DS continuation from the state after the last forced physics interval."""
-    from sim.ds import ideal_rollout, load_scenario
+    from sim.ds import ideal_rollout, load_scenario, restart_ideal
 
     with np.load(Path(run["run_dir"]) / "traj.npz", allow_pickle=False) as tr:
         t = tr["t"]
@@ -319,10 +319,8 @@ def post_pulse_ideal_rollout(run):
     ))
     if not np.array_equal(original, run["ideal_world"]):
         raise ValueError("DS integration does not reproduce the saved original ideal rollout")
-    x0 = world_to_model(point[None], run["embedding"])[0]
     n_steps = int(np.floor((t[-1] - end_s) / dt + 1e-9))
-    normalized = ideal_rollout(scenario["ds"], x0, dt, n_steps, rate)
-    world = model_to_world(normalized, run["embedding"])
+    world, x0 = restart_ideal(scenario["ds"], run["embedding"], point, dt, n_steps, rate)
     axes = run["displayed_axes"]
     metadata = {
         "state_source": prefix + "P",

@@ -1,6 +1,7 @@
 """Resolve experiment inputs, run the selected controller, and record its output."""
 
 from datetime import datetime, timezone
+from dataclasses import replace
 import hashlib
 from importlib.metadata import version
 import json
@@ -14,12 +15,14 @@ import traceback
 import numpy as np
 import yaml
 
+from evaluation.barrier import RegionClearance, resolve_barrier_model
 from evaluation.metrics import evaluate_saved_run
 from evaluation.run_artifacts import sha256, write_json
-from sim.ds import ROOT, demo_files, input_path, model_catalog
+from sim.disturbance import calibrate_pulse, number, perturbation_settings, plan_pulse, pulse_interval
+from sim.ds import ROOT, demo_files, input_path, model_catalog, restart_ideal
 from sim.robot import MENAGERIE_DIR, ROBOTS, gravity_artifact_path
 from sim.sim import build_case, replay_config
-from sim.starts import STATIC_UNHOLDABLE, StartUnavailable
+from sim.starts import STATIC_UNHOLDABLE, StartProblem, StartUnavailable
 from sim.controllers import pic, servo
 
 
@@ -49,6 +52,7 @@ def load_config(path, overrides=()):
         "plant",
         "pic",
         "disturbance",
+        "perturbation",
         "spatial",
         "multistart",
         "pairing",
@@ -64,12 +68,15 @@ def load_config(path, overrides=()):
             raise ValueError(f"Expected KEY=VALUE, received {item!r}")
         key, text = item.split("=", 1)
         parts = key.split(".")
+        perturbation_override = parts[0] == "perturbation"
         current = cfg
         for part in parts[:-1]:
-            if not isinstance(current, dict) or part not in current:
+            if not isinstance(current, dict) or (part not in current and not perturbation_override):
                 raise ValueError(f"Unknown configuration key: {key}")
+            if perturbation_override and current.get(part) is None:
+                current[part] = {}
             current = current[part]
-        if not isinstance(current, dict) or parts[-1] not in current:
+        if not isinstance(current, dict) or (parts[-1] not in current and not perturbation_override):
             raise ValueError(f"Unknown configuration key: {key}")
         current[parts[-1]] = yaml.safe_load(text)
     _, validate = select_controller(cfg)
@@ -84,6 +91,7 @@ def load_config(path, overrides=()):
         raise ValueError("T_max must be a positive integer multiple of dt")
     if not isinstance(cfg["disturbance"]["enabled"], bool):
         raise ValueError("disturbance.enabled must be a boolean")
+    perturbation_settings(cfg)
     # Keep legacy clear_every and pic.torque_limit.source in the YAML for provenance.
     return cfg
 
@@ -131,6 +139,99 @@ def git_state():
         "commit": git("rev-parse", "HEAD"),
         "status": git("status", "--porcelain=v1", "--untracked-files=all"),
     }
+
+
+def simulate(case, controller, compute_tracking, *, log_recovery=False):
+    if controller is pic:
+        return pic.run(case, compute_tracking=compute_tracking)
+    if log_recovery:
+        return servo.run(case, log_recovery=True)
+    return controller.run(case)
+
+
+def run_perturbation(case, controller, settings, saved, manifest, compute_tracking):
+    """Use the normal controller for the matched control, calibration trials and saved run."""
+    if case.cfg["disturbance"]["enabled"]:
+        raise ValueError("Enable either disturbance or perturbation for a run")
+    barrier_path = settings.get("barrier_checkpoint")
+    if saved is not None:
+        barrier_path = saved["barrier_checkpoint"]
+    package = case.scenario["package"]
+    candidate = (input_path(barrier_path) if barrier_path is not None
+                 else input_path(package["checkpoint"]).with_name("model_b.pth"))
+    provenance = dict(manifest)
+    if barrier_path is not None:
+        provenance["barrier_sha256"] = sha256(candidate) if candidate.is_file() else None
+    if saved is not None:
+        provenance["barrier_sha256"] = saved["barrier_sha256"]
+    checkpoint = candidate.relative_to(ROOT) if candidate.is_relative_to(ROOT) else candidate
+    plan = {"barrier_status": "unavailable", "barrier_checkpoint": str(checkpoint),
+            "barrier_sha256": None}
+    manifest["perturbation"] = plan
+    try:
+        if not candidate.is_file():
+            raise FileNotFoundError(f"Matching Barrier checkpoint missing: {checkpoint}")
+        barrier = resolve_barrier_model(package, provenance, candidate)
+        region = RegionClearance(case.scenario["domain"], case.emb.L, barrier)
+        plan.update(barrier_status="evaluated", barrier_sha256=provenance["barrier_sha256"])
+        manifest["barrier_sha256"] = plan["barrier_sha256"]
+    except (OSError, ValueError, RuntimeError, EOFError) as exc:
+        plan["barrier_reason"] = str(exc)
+        region = RegionClearance(case.scenario["domain"], case.emb.L, None)
+    calibration = settings.get("calibration")
+    if (saved is None and isinstance(calibration, dict)
+            and calibration.get("region", "green") == "green" and region.checkpoint is None):
+        plan["calibration"] = {"region": "green", "status": "unavailable"}
+        raise ValueError("Green-region calibration unavailable: " + plan["barrier_reason"])
+
+    plan["barrier_grid_step_m"] = region.grid_step_m
+    control = simulate(replace(case), controller, False)["traj"]
+
+    def disturbed_case(pulse):
+        return replace(case, cfg={**case.cfg, "disturbance": {"enabled": True, "pulses": [pulse]}})
+
+    if saved is None:
+        pulse, direction = plan_pulse(case, control, settings)
+        epsilon = number(settings.get("recovery_epsilon_m", 0.001), "recovery_epsilon_m", minimum=1e-12)
+        if calibration is None:
+            amplitude = number(settings.get("amplitude_N"), "amplitude_N", minimum=1e-12)
+        else:
+            def trial(candidate):
+                return simulate(disturbed_case(candidate), controller, False)["traj"]
+
+            amplitude, calibration = calibrate_pulse(pulse, direction, calibration, control, trial, region)
+        pulse["force_N"] = (amplitude * direction).tolist()
+    else:
+        pulse, calibration = saved["pulse"], saved["calibration"]
+        amplitude = number(saved["amplitude_N"], "saved amplitude_N", minimum=1e-12)
+        epsilon = number(saved["recovery_epsilon_m"], "saved recovery_epsilon_m", minimum=1e-12)
+        if not np.isclose(np.linalg.norm(pulse["force_N"]), amplitude, rtol=1e-12, atol=0):
+            raise ValueError("Saved perturbation force does not match its amplitude")
+    k, end = pulse_interval(pulse, case.sp.dt, len(control["t"]) - 1)
+    plan.update(pulse=pulse, amplitude_N=amplitude, recovery_epsilon_m=epsilon, calibration=calibration)
+    manifest["disturbance"] = {"enabled": True, "pulses": [pulse]}
+
+    effective = disturbed_case(pulse)
+    result = simulate(effective, controller, compute_tracking, log_recovery=True)
+    case.initial_state = effective.initial_state
+    tr = result["traj"]
+    if any(not np.array_equal(tr[key][:k + 1], control[key][:k + 1]) for key in ("P", "Q", "QD")):
+        raise ValueError("Disturbed trajectory and paired control differ before the pulse response")
+    post, _ = restart_ideal(case.ds, manifest["embedding"], tr["P"][end], case.sp.dt,
+                            len(tr["t"]) - 1 - end, case.rate)
+    box_m, B, barrier_m = region.measure(tr["Xn"])
+    if saved is None and calibration is not None:
+        final_clearance = box_m if calibration["region"] == "box" else np.minimum(box_m, barrier_m)
+        achieved = float(final_clearance.min())
+        if achieved < calibration["target_clearance_m"] or (
+            calibration["region"] == "green" and np.any(B > 0)
+        ):
+            raise ValueError("Applied pulse failed the calibrated clearance target")
+        calibration["achieved_clearance_m"] = achieved
+    tr.update(P_control=control["P"], P_ideal_post_pulse=post, clearance_box_m=box_m)
+    if B is not None:
+        tr.update(barrier_B_in_X=B, clearance_barrier_m=barrier_m)
+    return result, plan
 
 
 def run_single(cfg, output, *, hashes=None, command_line=None, start_id=None,
@@ -205,6 +306,7 @@ def run_single(cfg, output, *, hashes=None, command_line=None, start_id=None,
     started = time.perf_counter()
     stage = "start_ik"
     case = None
+    row = None
 
     def save_start(row):
         manifest["start_id"] = row["start_id"]
@@ -270,8 +372,22 @@ def run_single(cfg, output, *, hashes=None, command_line=None, start_id=None,
             flush=True,
         )
         stage = "simulation"
-        result = (pic.run(case, compute_tracking=False)
-                  if controller is pic and not compute_tracking else controller.run(case))
+        index = start.get("index", 0) if isinstance(start, dict) else 0
+        identity = start_id or (row or {}).get("start_id") or f"start_{int(index):03d}"
+        settings = perturbation_settings(cfg, identity)
+        frozen = (start_row or {}).get("perturbation")
+        if settings.get("enabled") is not False and (frozen is not None or settings.get("enabled")):
+            stage = "perturbation"
+            result, plan = run_perturbation(case, controller, settings, frozen, manifest, compute_tracking)
+            if row is None:
+                row = StartProblem(case, identity).record(case.q_start)
+            # Preserve the originally recorded calibration and checkpoint on replay.
+            save_start({**row, "perturbation": frozen if frozen is not None else plan})
+        else:
+            if frozen is not None:
+                row.pop("perturbation")
+                save_start(row)
+            result = simulate(case, controller, compute_tracking)
         stage = "artifacts"
         trajectory = result["traj"]
         np.savez_compressed(output / "traj.npz", **trajectory)

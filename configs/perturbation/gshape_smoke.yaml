@@ -1,0 +1,19 @@
+# Fixed pulse. Barrier evaluation is unavailable without a matching local checkpoint.
+model: LASA/GShape
+model_catalog: configs/models.yaml
+controller: servo
+robot: FR3
+sim: {dt: 0.001, T_max: 0.2, seed: 0, success_frac: 0.01, start_criterion: closest_to_reference, ik: {}}
+task:
+  mode: pos
+  center: [0.5, 0.0, 0.5]
+  L_m: 0.1
+  anchor: [0.0, 0.0]
+  plane: {e1: [1, 0, 0], e2: [0, 1, 0]}
+disturbance: {enabled: false, pulses: []}
+perturbation:
+  enabled: true
+  trigger: {arc_fraction: 0.3}
+  direction: {mode: path_normal, sign: -1}
+  amplitude_N: 5.0
+  duration_s: 0.02

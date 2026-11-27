@@ -1,0 +1,22 @@
+# Fixed axis5 pulse. Barrier evaluation requires a matching local checkpoint.
+model: LASA/Worm
+model_catalog: configs/models.yaml
+controller: servo
+robot: FR3
+sim: {dt: 0.001, T_max: 0.2, seed: 0, success_frac: 0.01, start_criterion: closest_to_reference, ik: {}}
+task:
+  mode: pos
+  orientation: axis5
+  tool_axis_local: [0, 0, 1]
+  tool_direction_world: inward_plane_normal
+  center: [0.5, 0.0, 0.5]
+  L_m: 0.1
+  anchor: [0.0, 0.0]
+  plane: {e1: [1, 0, 0], e2: [0, 1, 0]}
+disturbance: {enabled: false, pulses: []}
+perturbation:
+  enabled: true
+  trigger: {time_s: 0.04}
+  direction: {mode: nearest_x}
+  amplitude_N: 5.0
+  duration_s: 0.02

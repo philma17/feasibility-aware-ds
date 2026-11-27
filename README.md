@@ -119,6 +119,113 @@ exit code 1 after writing its tables.
 Run the start and replay regression tests with
 `python -B -m unittest discover -s tests -p test_starts.py`.
 
+## TCP perturbation smoke tests
+
+Enable `perturbation` in YAML to run one TCP force pulse with a matched, undisturbed
+TCP control. Both simulations use the same robot, plant, controller, and initial
+joint state. The legacy `disturbance` block must be disabled for these runs.
+`perturbation.enabled` defaults to false for new runs. A saved perturbed start
+replays its exact time, duration, and world force vector. Set
+`perturbation.enabled: false` explicitly to run an undisturbed control from that row.
+
+Use a fixed trigger `trigger: {time_s: 0.04}` or a progress trigger
+`trigger: {arc_fraction: 0.3}`. The progress trigger uses the first ideal sample
+at or above that fraction of the arc length to first ideal goal entry, or to the
+end of the horizon when there is no entry. Time and duration must fit on the
+physics grid. Direction modes are:
+
+- `{mode: world, vector: [0, 1, 0]}` normalizes a world vector.
+- `{mode: path_normal, sign: -1}` uses the signed normal to the ideal tangent
+  in the plane of the first two embedding axes. The default sign is +1.
+- `{mode: nearest_x}` points toward the closest face of the box `X` from the
+  matched control TCP at onset. Ties follow model axis order, then lower face.
+
+Set `amplitude_N` for a fixed pulse or choose `calibration`. A YAML
+`perturbation.starts` mapping overrides settings for individual start IDs.
+For example, this changes the duration for one start and disables another:
+
+```yaml
+perturbation:
+  enabled: true
+  trigger: {time_s: 0.04}
+  direction: {mode: world, vector: [0, 1, 0]}
+  amplitude_N: 5
+  duration_s: 0.02
+  starts:
+    start_001: {duration_s: 0.03}
+    start_003: {enabled: false}
+```
+
+### Green-region calibration
+
+`calibration.region` defaults to `green` for `X ∩ {B ≤ 0}`. The solver tests
+the undisturbed control and the configured amplitude cap, then bisects a
+passing/failing bracket for the chosen direction. It measures clearance over
+all logged physics states, including before onset and after the pulse. The
+saved result records the passing amplitude, bracket, and observed minimum.
+`amplitude_limit` means the cap itself passed. Bisection finds a passing
+amplitude in its bracket with the configured force resolution.
+
+Inside `X`, the distance to its boundary is the smallest face gap. Outside,
+depth is the Euclidean distance back to the box. For 2D models, the distance
+to `B=0` is the shortest Euclidean distance to the linearly interpolated
+contour segments on a 401 × 401 grid in `X`. In 3D it is estimated from the
+nearest interpolated zero crossing on a 65 × 65 × 65 grid of edges. The
+embedding scale converts these distances to metres. The green clearance is
+the smaller of the box and barrier distances, signed by the measured side.
+The barrier sign is evaluated directly at each in-box TCP sample. These
+measurements use the logged timestamps and a discrete contour estimate.
+
+The default checkpoint is the selected model's sibling `model_b.pth`.
+An explicit `perturbation.barrier_checkpoint` must have a matching sibling
+`model_f.pth`. If the checkpoint is unavailable, fixed pulses still report
+box events and green calibration reports `unavailable`.
+`calibration.region: box` explicitly requests a box-only test.
+
+### Five Obstacle matched pair and replay
+
+```bash
+python -B main.py configs/perturbation/five_obstacle_smoke.yaml \
+  --set perturbation.enabled=false --output results/five-obstacle-smoke-control
+python -B main.py configs/perturbation/five_obstacle_smoke.yaml \
+  --start-list results/five-obstacle-smoke-control/starts.json --start-id start_000 \
+  --output results/five-obstacle-smoke-pulsed
+python -B main.py configs/perturbation/five_obstacle_smoke.yaml \
+  --start-list results/five-obstacle-smoke-pulsed/starts.json --start-id start_000 \
+  --output results/five-obstacle-smoke-replay
+cmp results/five-obstacle-smoke-{pulsed,replay}/traj.npz
+```
+
+Inspect `starts.json` and `manifest.json` for the applied pulse and calibration,
+`metrics.json` for the measured results, and `traj.npz` for `physics_F_ext`,
+`P_control`, `P_ideal`, `P_ideal_post_pulse`, and the distance traces.
+`config_resolved.yaml` records the YAML inputs. Batch runs expose the same
+metrics in `runs.csv`.
+
+| Metric | Reference and time window | Unit |
+| --- | --- | --- |
+| `recovery_max_deflection_m` | Maximum synchronized 3D distance to the matched undisturbed TCP, from onset to the final sample | m |
+| `recovery_time_s` | Time from pulse end to the first synchronized distance ≤ `recovery_epsilon_m`, or null if the TCP never entered the band | s |
+| `original_ideal_mse_xy_m2`, `original_ideal_dtw_xy_m` | Original ideal rollout, from pulse end to the final sample using the same timestamps | m², m |
+| `post_pulse_ideal_mse_xy_m2`, `post_pulse_ideal_dtw_xy_m` | Ideal rollout restarted at the measured TCP projected into model coordinates at pulse end, through the final sample | m², m |
+| `domain_exit*`, `barrier_exit*`, minimum clearance | Outside `X` and strict `B > 0` inside `X`, over the full run. Durations sum sample intervals whose left endpoint is outside. Depths use the distances above. | flag, s, m |
+| `recovery_peak_applied_torque_Nm`, `recovery_peak_qacc_rad_s2`, `recovery_saturation_*` | Onset through the last executed interval. Saturation uses PIC clipping or the servo's actuator and joint limits. | Nm, rad/s², intervals, fraction |
+| `success`, `final_distance_m`, `t_reach_s` | Configured goal radius and goal position. Success and error at the final sample, first entry over the full run. | flag, m, s |
+
+Both MSEs use synchronized squared planar Euclidean error in the first two
+task coordinates. Both DTWs use the existing mean planar distance after arc
+length resampling.
+
+Small fixed-pulse examples for CShape, GShape, NShape, PShape, and Worm:
+
+```bash
+for shape in cshape gshape nshape pshape worm; do
+  python -B main.py "configs/perturbation/${shape}_smoke.yaml" \
+    --output "results/${shape}-perturbation-smoke"
+done
+python -B -m unittest discover -s tests -p test_starts.py -k smoke_perturbation
+```
+
 ## Reduced torque limits
 
 `plant.torque_limit_mode` defaults to `uniform` and keeps

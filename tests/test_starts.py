@@ -219,6 +219,92 @@ class StartTests(unittest.TestCase):
         np.testing.assert_array_equal(result["force_sat_steps_per_joint"], saturated)
 
 
+class PerturbationSmokeTests(unittest.TestCase):
+    def test_smoke_perturbation_five_obstacle_green_calibration_and_replay(self):
+        config = "configs/perturbation/five_obstacle_smoke.yaml"
+        with TemporaryDirectory() as tmp:
+            nominal, pushed, batch = (Path(tmp) / name for name in ("nominal", "pushed", "batch"))
+            self.assertEqual(main([config, "--set", "perturbation.enabled=false",
+                                   "--output", str(nominal)]), 0)
+            self.assertEqual(main([config, "--start-list", str(nominal / "starts.json"),
+                                   "--start-id", "start_000", "--output", str(pushed)]), 0)
+            metrics = json.loads((pushed / "metrics.json").read_text())
+            saved = json.loads((pushed / "starts.json").read_text())[0]["perturbation"]
+            self.assertEqual(saved["calibration"]["status"], "bisected")
+            self.assertEqual(saved["calibration"]["region"], "green")
+            self.assertEqual(metrics["barrier_exit_status"], "evaluated")
+            self.assertFalse(metrics["domain_exit"])
+            self.assertFalse(metrics["barrier_exit"])
+            self.assertGreaterEqual(metrics["min_green_clearance_m"], 0.001)
+            self.assertLess(metrics["min_green_clearance_m"], metrics["min_box_clearance_m"])
+            self.assertEqual(metrics["min_green_clearance_m"], saved["calibration"]["achieved_clearance_m"])
+            self.assertGreater(metrics["recovery_max_deflection_m"], 0)
+            self.assertGreater(metrics["original_ideal_mse_xy_m2"], metrics["post_pulse_ideal_mse_xy_m2"])
+            with np.load(nominal / "traj.npz") as control, np.load(pushed / "traj.npz") as disturbed:
+                np.testing.assert_array_equal(control["P"], disturbed["P_control"])
+                np.testing.assert_array_equal(disturbed["P"][120, :2], disturbed["P_ideal_post_pulse"][0, :2])
+            with patch("experiment.calibrate_pulse", side_effect=AssertionError("replay calibrated again")):
+                self.assertEqual(main([config, "--set", "perturbation.duration_s=0.001", "--runs", "1",
+                                       "--start-list", str(pushed / "starts.json"), "--output", str(batch)]), 0)
+            replayed = batch / "start_000"
+            self.assertEqual((pushed / "traj.npz").read_bytes(), (replayed / "traj.npz").read_bytes())
+            self.assertEqual((pushed / "metrics.json").read_bytes(), (replayed / "metrics.json").read_bytes())
+            self.assertIn("min_green_clearance_m", (batch / "runs.csv").read_text().splitlines()[0])
+
+    def test_smoke_perturbation_robot_task_and_controller_matrix(self):
+        for robot in ("FR3", "FR3_fixed_J3", "UR5e"):
+            for orientation in ("none", "axis5"):
+                for controller in ("pic", "servo"):
+                    with self.subTest(robot=robot, orientation=orientation, controller=controller):
+                        cfg = load_config("configs/worm_axis5_pic.yaml", [
+                            f"robot={robot}", f"task.orientation={orientation}", f"controller={controller}",
+                            "sim.T_max=0.04", "perturbation.enabled=true",
+                            "perturbation.trigger={time_s: 0.005}",
+                            "perturbation.direction={mode: world, vector: [0, 1, 0]}",
+                            "perturbation.amplitude_N=5.0", "perturbation.duration_s=0.01",
+                            "perturbation.barrier_checkpoint=missing-local-barrier/model_b.pth",
+                            "perturbation.starts.start_000={amplitude_N: 7.0, trigger: {arc_fraction: 0.3}, "
+                            "direction: {mode: path_normal, sign: -1}}",
+                        ])
+                        with TemporaryDirectory() as tmp:
+                            path = Path(tmp) / "smoke"
+                            self.assertEqual(run_single(cfg, path), 0)
+                            with np.load(path / "traj.npz") as tr:
+                                force = tr["physics_F_ext"]
+                                mask = np.any(force != 0, axis=1)
+                                self.assertEqual(mask.sum(), 10)
+                                np.testing.assert_allclose(np.linalg.norm(force[mask], axis=1), 7.0)
+                                self.assertTrue(np.isfinite(tr["qacc"]).all())
+                            metrics = json.loads((path / "metrics.json").read_text())
+                            self.assertEqual(metrics["barrier_exit_status"], "unavailable")
+                            self.assertNotIn("barrier_exit", metrics)
+                            self.assertGreater(metrics["recovery_max_deflection_m"], 0)
+
+    def test_smoke_perturbation_box_only_and_unavailable_green(self):
+        cfg = load_config("configs/worm_axis5_pic.yaml", [
+            "sim.T_max=0.06", "perturbation.enabled=true", "perturbation.trigger={time_s: 0.01}",
+            "perturbation.direction={mode: nearest_x}", "perturbation.duration_s=0.025",
+            "perturbation.barrier_checkpoint=missing-local-barrier/model_b.pth",
+            "perturbation.calibration={region: box, min_clearance_m: 0.004, max_amplitude_N: 300}",
+        ])
+        with TemporaryDirectory() as tmp:
+            box, green = (Path(tmp) / name for name in ("box-only", "green-unavailable"))
+            self.assertEqual(run_single(cfg, box), 0)
+            metrics = json.loads((box / "metrics.json").read_text())
+            self.assertEqual(metrics["calibration"]["region"], "box")
+            self.assertEqual(metrics["barrier_exit_status"], "unavailable")
+            self.assertFalse(metrics["domain_exit"])
+            self.assertGreaterEqual(metrics["min_box_clearance_m"], 0.004)
+            self.assertNotIn("min_green_clearance_m", metrics)
+
+            cfg["perturbation"]["calibration"]["region"] = "green"
+            self.assertEqual(run_single(cfg, green), 1)
+            manifest = json.loads((green / "manifest.json").read_text())
+            self.assertEqual(manifest["perturbation"]["barrier_status"], "unavailable")
+            self.assertEqual(manifest["perturbation"]["calibration"]["status"], "unavailable")
+            self.assertFalse((green / "traj.npz").exists())
+
+
 class HeadroomSmokeTests(unittest.TestCase):
     def test_smoke_headroom_k1_start_001_matches_uniform(self):
         cfg = start_config(load_config("configs/worm_axis5_pic.yaml", ["sim.T_max=0.004"]), 2, 1)

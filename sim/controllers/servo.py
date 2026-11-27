@@ -38,6 +38,7 @@ def _run_source(
     position_mode="xyz",
     pulses=(),
     observe_start=None,
+    log_recovery=False,
 ) -> dict:
     """Execute the native position servo from the resolved joint start.
 
@@ -88,6 +89,7 @@ def _run_source(
     QD_CMD = np.zeros((N, n))
     TAU_CMD = np.zeros((N, n))
     TAU_APP = np.zeros((N, n))
+    QACC = np.zeros_like(TAU_APP) if log_recovery else None
     ori = np.zeros(N + 1)
     dperp = np.zeros(N + 1)
     smin = np.full(N, np.inf)
@@ -139,6 +141,8 @@ def _run_source(
     def after_step(k):
         nonlocal first_contact
         TAU_APP[k] = d.qfrc_actuator[robot.dadr]
+        if QACC is not None:
+            QACC[k] = d.qacc[robot.dadr]
         if contact_check:
             ncon[k] = d.ncon
             if d.ncon and first_contact is None:
@@ -250,10 +254,12 @@ def _run_source(
     ])
     if environment is not None:
         res["traj"].update(environment.trajectory(m, d))
+    if QACC is not None:
+        res["traj"].update(qacc=QACC, torque_saturated=np.any(sat, axis=1))
     return res
 
 
-def run(case):
+def run(case, *, log_recovery=False):
     """Run the native position servo without extra gravity feedforward."""
     return _run_source(
         case.robot,
@@ -269,4 +275,5 @@ def run(case):
         position_mode=case.position_mode,
         observe_start=case.observe_start,
         pulses=case.cfg["disturbance"]["pulses"] if case.cfg["disturbance"]["enabled"] else (),
+        log_recovery=log_recovery,
     )

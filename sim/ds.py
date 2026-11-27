@@ -267,6 +267,14 @@ def ideal_rollout(ds, x0_n, dt: float, n_steps: int, rate: float) -> np.ndarray:
     return X
 
 
+def restart_ideal(ds, embedding, point, dt, n_steps, rate):
+    """Restart the ideal DS from the model coordinates of the measured TCP."""
+    from evaluation.barrier import model_to_world, world_to_model
+
+    x0 = world_to_model(np.asarray(point)[None], embedding)[0]
+    return model_to_world(ideal_rollout(ds, x0, dt, n_steps, rate), embedding), x0
+
+
 SPATIAL_DEFAULT = {
     "center": [0.50, 0.0, 0.50],
     "L_m": 0.10,

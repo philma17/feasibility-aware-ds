@@ -120,6 +120,72 @@ def barrier_values(path, points):
     return result
 
 
+def box_clearance(points, box):
+    """Signed Euclidean distance to the box boundary in model coordinates."""
+    points, box = np.asarray(points), np.asarray(box)
+    lo, hi = box.T
+    gap = np.minimum(points - lo, hi - points).min(axis=-1)
+    outside = np.linalg.norm(points - np.clip(points, lo, hi), axis=-1)
+    return np.where(gap >= 0, gap, -outside)
+
+
+class RegionClearance:
+    """Measure the closed box and the sampled B=0 geometry in that box."""
+
+    def __init__(self, box, scale, checkpoint):
+        self.box, self.scale, self.checkpoint = np.asarray(box), scale, checkpoint
+        self.grid_step_m = self.contours = self.surface = None
+        if checkpoint is None:
+            return
+        dim = len(box)
+        n = 401 if dim == 2 else 65
+        axes = [np.linspace(lo, hi, n) for lo, hi in self.box]
+        self.grid_step_m = ((self.box[:, 1] - self.box[:, 0]) * scale / (n - 1)).tolist()
+        grid = np.stack(np.meshgrid(*axes, indexing="ij"), axis=-1)
+        values = barrier_values(checkpoint, grid.reshape(-1, dim)).reshape(grid.shape[:-1])
+        if dim == 2:
+            from contourpy import contour_generator
+
+            contours = contour_generator(x=axes[0], y=axes[1], z=values.T).lines(0)
+            self.contours = [line for line in contours if len(line) > 1]
+        else:
+            from scipy.spatial import cKDTree
+
+            crossings = [grid[values == 0]]
+            for axis in range(dim):
+                a, b = np.moveaxis(values, axis, 0), np.moveaxis(grid, axis, 0)
+                cut = (a[:-1] < 0) != (a[1:] < 0)
+                left, right = a[:-1][cut], a[1:][cut]
+                fraction = -left / (right - left)
+                crossings.append(b[:-1][cut] + fraction[:, None] * (b[1:][cut] - b[:-1][cut]))
+            points = np.concatenate(crossings)
+            if len(points):
+                self.surface = cKDTree(points)
+
+    def measure(self, points, *, with_barrier=True):
+        """Return distances in metres and a direct B evaluation for states in X."""
+        from evaluation.metrics import point_to_polyline
+
+        box_m = self.scale * box_clearance(points, self.box)
+        if not with_barrier or self.checkpoint is None:
+            return box_m, None, None
+        inside = box_m >= 0
+        values = np.full(len(points), np.nan)
+        signed = np.full(len(points), np.inf)
+        if inside.any():
+            p = points[inside]
+            B = barrier_values(self.checkpoint, p)
+            values[inside] = B
+            distance = np.full(len(p), np.inf)
+            if self.contours:
+                for contour in self.contours:
+                    np.minimum(distance, point_to_polyline(p, contour), out=distance)
+            elif self.surface is not None:
+                distance = self.surface.query(p)[0]
+            signed[inside] = np.where(B == 0, 0, np.where(B > 0, -distance, distance)) * self.scale
+        return box_m, values, signed
+
+
 def path_events(t, points, values, box):
     """Count strict B>0 only in closed X; box exits are a separate sampled event."""
     t, points, values = np.asarray(t), np.asarray(points), np.asarray(values)
