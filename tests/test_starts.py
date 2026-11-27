@@ -22,7 +22,7 @@ from sim.robot import (
     position_servo_map, scaled_sigma_min, solve_qdot, synthetic_frictionloss, task_rows,
 )
 from sim.starts import NO_IK, NO_PAIR, STATIC_UNHOLDABLE, StartProblem, StartUnavailable
-from tools.generate_fr3_variants import GRAVITY_MODELS
+from tools.generate_gravity_artifacts import GRAVITY_MODELS
 
 
 class StartTests(unittest.TestCase):

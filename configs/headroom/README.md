@@ -24,7 +24,7 @@ evaluates the nominal start and 20 indexed starts from each of
 config and robot were available and passed the contact and angle checks.
 
 ```bash
-python -B -c 'from tools.generate_fr3_variants import generate_gravity_artifacts; generate_gravity_artifacts()'
+python -B -c 'from tools.generate_gravity_artifacts import generate_gravity_artifacts; generate_gravity_artifacts()'
 ```
 
 ## Sensitivity to seed and sample count
