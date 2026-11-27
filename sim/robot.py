@@ -432,15 +432,20 @@ def orientation_target(task, emb):
     return Target("pos")
 
 
-def scaled_sigma_min(rows, rotation_length_m=1.0):
+def scaled_sigma_min(rows, rotation_length_m=1.0, *, with_rank=False):
     """Smallest required task singular value, with angular rows in m/rad."""
-    if rows.shape[1] < rows.shape[0]:
+    if with_rank and rows.size == 0:
+        return 0.0, 0
+    if not with_rank and rows.shape[1] < rows.shape[0]:
         return 0.0
     if len(rows) > 3:
         rows = rows.copy()
         rows[3:] *= rotation_length_m
     values = np.linalg.svd(rows, compute_uv=False)
     cutoff = values[0] * max(rows.shape) * np.finfo(float).eps
+    if with_rank:
+        rank = int(np.sum(values > cutoff))
+        return (float(values[-1]) if rank == rows.shape[0] else 0.0), rank
     return float(values[-1]) if values[-1] > cutoff else 0.0
 
 

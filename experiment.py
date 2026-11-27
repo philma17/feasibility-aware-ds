@@ -52,6 +52,7 @@ def load_config(path, overrides=()):
         "plant",
         "pic",
         "disturbance",
+        "diagnostics",
         "perturbation",
         "spatial",
         "multistart",
@@ -92,6 +93,8 @@ def load_config(path, overrides=()):
         raise ValueError("T_max must be a positive integer multiple of dt")
     if not isinstance(cfg["disturbance"]["enabled"], bool):
         raise ValueError("disturbance.enabled must be a boolean")
+    if not isinstance(cfg.get("diagnostics", False), bool):
+        raise ValueError("diagnostics must be a boolean")
     perturbation_settings(cfg)
     # Keep legacy clear_every and pic.torque_limit.source in the YAML for provenance.
     return cfg

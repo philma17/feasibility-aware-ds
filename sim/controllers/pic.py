@@ -324,6 +324,7 @@ def _run_source(
         "sigma_min_task",
     )
     S = {k: np.zeros(N + 1) for k in sc_keys}
+    task_rank = np.empty(N + 1, dtype=int) if case.cfg.get("diagnostics") else None
     old_flags = int(m.opt.disableflags)
     # Disable MJCF position servos so they cannot add torque to PIC's direct input.
     m.opt.disableflags = old_flags | int(mujoco.mjtDisableBit.mjDSBL_ACTUATION)
@@ -353,7 +354,11 @@ def _run_source(
             e_rot = rot_error(R, R_ref)
             J_task = J6 if orient is not None else Jp
         diagnostic_rows = emb.E.T @ Jp if case.position_mode == "xy" else J_task
-        S["sigma_min_task"][k] = scaled_sigma_min(diagnostic_rows, sp.sigma_rotation_length_m)
+        sigma = scaled_sigma_min(diagnostic_rows, sp.sigma_rotation_length_m, with_rank=task_rank is not None)
+        if task_rank is None:
+            S["sigma_min_task"][k] = sigma
+        else:
+            S["sigma_min_task"][k], task_rank[k] = sigma
         S["ori_err"][k] = float(np.linalg.norm(e_rot))
         L["OMEGA"][k] = omega
         if orient is not None and orient.mode in ("hold", "axis5"):
@@ -555,6 +560,8 @@ def _run_source(
     }
     if compute_tracking:
         res["traj"].update(err_sync_plane=e_sync, geom_dev_plane=g_dev)
+    if task_rank is not None:
+        res["traj"]["task_rank"] = task_rank
     if environment is not None:
         res["traj"].update(environment.trajectory(m, d))
     if clearance is not None:

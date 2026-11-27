@@ -4,6 +4,24 @@ from __future__ import annotations
 import numpy as np
 
 
+DIAGNOSTIC_METRICS = (
+    "t_sigma_min_s",
+    "task_rank_min", "task_rank_max", "task_rank_changes",
+    "pic_projector_rank_min", "pic_projector_rank_max", "pic_projector_rank_changes",
+    "servo_dls_min_sigma_unscaled", "servo_dls_active_steps", "servo_dls_active_fraction",
+    "servo_dls_first_active_s",
+    "peak_abs_qd_rad_s", "peak_abs_commanded_torque_nm", "peak_abs_applied_torque_nm",
+    "torque_saturation_fraction", "actuator_saturation_steps",
+)
+
+
+def joint_signal_peak(signal, row_counts, stop):
+    if (signal is not None and signal.ndim == 2 and signal.shape[0] in row_counts
+            and signal.shape[1] > 0 and stop > 0 and np.isfinite(signal[:stop]).all()):
+        return float(np.abs(signal[:stop]).max())
+    return None
+
+
 def peak_torque_ratio(torque, limits):
     magnitude = np.abs(torque)
     zero = np.asarray(limits) == 0
@@ -321,7 +339,62 @@ def perturbation_metrics(tr, manifest):
     return result
 
 
-def summarize_trajectory(tr, cfg, manifest, tracking=None, *, window_radius_m=None):
+def diagnostic_metrics(tr, times, controller, servo_report):
+    """Summarize measured states and executed intervals with their original definitions."""
+    n = len(times) - 1
+    metrics = {}
+    sigma = tr.get("sigma_min_task")
+    if sigma is not None and sigma.shape == times.shape and np.isfinite(sigma).all():
+        metrics["t_sigma_min_s"] = float(times[np.argmin(sigma)])
+
+    def ranks(prefix, values, rows):
+        if values is not None and values.shape == (rows,) and np.isfinite(values).all():
+            metrics.update({
+                f"{prefix}_rank_min": int(values.min()),
+                f"{prefix}_rank_max": int(values.max()),
+                f"{prefix}_rank_changes": int(np.count_nonzero(np.diff(values))),
+            })
+
+    ranks("task", tr.get("task_rank"), n + 1)
+    q, null_dim = tr.get("Q"), tr.get("null_dim")
+    if controller == "pic" and q is not None and q.ndim == 2 and null_dim is not None:
+        if null_dim.shape in ((n,), (n + 1,)):
+            ranks("pic_projector", q.shape[1] - null_dim[:n], n)
+
+    commanded, applied = tr.get("tau_cmd"), tr.get("tau_applied")
+    metrics.update(
+        peak_abs_qd_rad_s=joint_signal_peak(tr.get("QD"), (n + 1,), n + 1),
+        peak_abs_commanded_torque_nm=joint_signal_peak(commanded, (n, n + 1), n),
+        peak_abs_applied_torque_nm=joint_signal_peak(applied, (n, n + 1), n),
+    )
+    if controller == "pic":
+        if (metrics["peak_abs_commanded_torque_nm"] is not None
+                and metrics["peak_abs_applied_torque_nm"] is not None
+                and commanded.shape[1] == applied.shape[1]):
+            metrics["actuator_saturation_steps"] = int(np.any(commanded[:n] != applied[:n], axis=1).sum())
+    elif controller == "servo":
+        raw_sigma = tr.get("servo_dls_sigma_min_unscaled")
+        if raw_sigma is not None and raw_sigma.shape == (n,) and np.isfinite(raw_sigma).all():
+            metrics["servo_dls_min_sigma_unscaled"] = float(raw_sigma.min())
+        else:
+            saved_sigma = servo_report.get("min_sigma_min")
+            if type(saved_sigma) in (int, float) and np.isfinite(saved_sigma):
+                metrics["servo_dls_min_sigma_unscaled"] = saved_sigma
+        count = servo_report.get("n_damped_steps")
+        lam2 = tr.get("servo_dls_lambda2")
+        if lam2 is not None and lam2.shape == (n,) and np.isfinite(lam2).all():
+            active = np.flatnonzero(lam2 > 0)
+            count = len(active)
+            metrics["servo_dls_first_active_s"] = float(times[active[0]]) if count else None
+        if type(count) is int and 0 <= count <= n:
+            metrics.update(servo_dls_active_steps=count, servo_dls_active_fraction=count / n)
+        saturated = servo_report.get("n_force_sat_steps")
+        if type(saturated) is int and 0 <= saturated <= n:
+            metrics["actuator_saturation_steps"] = saturated
+    return metrics
+
+
+def summarize_trajectory(tr, cfg, manifest, tracking=None, *, window_radius_m=None, diagnostics=None):
     """Evaluate logged samples using the coordinates and limits recorded by the producer."""
     metrics = {}
     times = tr.get("t")
@@ -408,20 +481,35 @@ def summarize_trajectory(tr, cfg, manifest, tracking=None, *, window_radius_m=No
     metrics["clearance_status"] = inputs.get("clearance_status")
     if "P_control" in tr:
         metrics.update(perturbation_metrics(tr, manifest))
+    if diagnostics is not None and n is not None and times.ndim == 1 and n > 0 and np.isfinite(times).all():
+        metrics.update(diagnostic_metrics(tr, times, cfg.get("controller", manifest.get("controller")), diagnostics))
     return metrics
 
 
-def evaluate_saved_run(directory, manifest=None, *, tracking=None, window_radius_m=None):
+def evaluate_saved_run(directory, manifest=None, *, tracking=None, window_radius_m=None, diagnostics=False):
     """Compute derived metrics without constructing a live simulation case."""
     import json
     from pathlib import Path
-    from evaluation.run_artifacts import read_config, read_trajectory
+    from evaluation.run_artifacts import read_config, read_trajectory, sha256
 
     directory = Path(directory)
     if manifest is None:
         manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
     trajectory = read_trajectory(directory, manifest)
     cfg = read_config(directory, manifest)
+    servo_report = None
+    if diagnostics or cfg.get("diagnostics"):
+        servo_report = {}
+        if cfg.get("controller", manifest.get("controller")) == "servo":
+            path = directory / "controller.json"
+            expected = manifest.get("artifact_sha256", {}).get(path.name)
+            try:
+                if expected is None or sha256(path) == expected:
+                    saved = json.loads(path.read_text(encoding="utf-8"))
+                    if isinstance(saved, dict):
+                        servo_report = saved
+            except (OSError, ValueError):
+                pass  # Trajectory diagnostics remain available.
     if "evaluation_inputs" not in manifest and ("config" in manifest or "input_sha256" in manifest):
         from evaluation.barrier import saved_model_inputs
 
@@ -437,4 +525,5 @@ def evaluate_saved_run(directory, manifest=None, *, tracking=None, window_radius
                 "unsafe": spec.get("unsafe"),
                 "clearance_status": unsafe.describe(),
             }}
-    return summarize_trajectory(trajectory, cfg, manifest, tracking, window_radius_m=window_radius_m)
+    return summarize_trajectory(trajectory, cfg, manifest, tracking, window_radius_m=window_radius_m,
+                                diagnostics=servo_report)

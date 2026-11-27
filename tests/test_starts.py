@@ -1,6 +1,7 @@
 """Reproducibility and task geometry at the same interfaces used by the CLI."""
 import unittest
 from copy import deepcopy
+import csv
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import json
@@ -292,6 +293,45 @@ class PlacementSearchSmokeTests(unittest.TestCase):
                     self.assertGreater(trial["waypoints_checked"], 1)
                     self.assertGreater(trial["sigma_min_start"], threshold)
                     self.assertLess(trial["sigma_min_checked"], threshold)
+
+
+class PostureDiagnosticsSmokeTests(unittest.TestCase):
+    def test_smoke_diagnostics_keep_scaled_sigma_and_servo_dls_distinct(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for controller in ("pic", "servo"):
+                with self.subTest(controller=controller):
+                    config, output = root / f"{controller}.yaml", root / controller
+                    cfg = load_config("configs/worm_axis5_pic.yaml", [
+                        f"controller={controller}", "sim.n_starts=1", "sim.T_max=0.004",
+                        "sim.ik.eps=1.0",  # Smoke-test value that activates servo DLS.
+                    ])
+                    config.write_text(yaml.safe_dump({**cfg, "diagnostics": True}))
+                    self.assertEqual(main([str(config), "--runs", "1", "--output", str(output)]), 0)
+                    with (output / "runs.csv").open() as handle:
+                        row = next(csv.DictReader(handle))
+                    with np.load(output / "start_000/traj.npz") as tr:
+                        self.assertEqual(float(row["sigma_min_start"]), tr["sigma_min_task"][0])
+                        self.assertEqual(float(row["t_sigma_min_s"]), tr["t"][np.argmin(tr["sigma_min_task"])])
+                        self.assertEqual(float(row["peak_abs_qd_rad_s"]), np.abs(tr["QD"]).max())
+                        self.assertEqual(float(row["peak_abs_applied_torque_nm"]), np.abs(tr["tau_applied"]).max())
+                        self.assertEqual(row["task_rank_min"], "5")
+                        self.assertEqual(row["task_rank_changes"], "0")
+                        self.assertEqual(row["actuator_saturation_steps"], "0")
+                        self.assertNotEqual(row["mse_sync_plane_m2"], "NA")
+                        if controller == "pic":
+                            self.assertEqual(row["pic_projector_rank_min"], "5")
+                            self.assertEqual(row["pic_projector_rank_changes"], "0")
+                            self.assertEqual(row["servo_dls_active_steps"], "NA")
+                        else:
+                            self.assertEqual(row["pic_projector_rank_min"], "NA")
+                            self.assertEqual(row["servo_dls_active_steps"], "4")
+                            self.assertEqual(float(row["servo_dls_first_active_s"]), 0)
+                            self.assertEqual(len(tr["servo_dls_lambda2"]), 4)
+                            self.assertGreater(tr["servo_dls_lambda2"].min(), 0)
+                            solver_sigma = float(row["servo_dls_min_sigma_unscaled"])
+                            self.assertEqual(solver_sigma, tr["servo_dls_sigma_min_unscaled"].min())
+                            self.assertGreater(solver_sigma, float(row["sigma_min_run"]))
 
 
 class PerturbationSmokeTests(unittest.TestCase):

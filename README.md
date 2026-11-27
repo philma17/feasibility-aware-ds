@@ -349,3 +349,32 @@ draw their own starts. The first passing candidate is written as a runnable
 candidate, with the minimum checked so far and the failure point where
 available. An exhausted search returns 1 and records `no_placement_found`.
 Without `--output`, the YAML goes to stdout and the report to stderr.
+
+## Posture diagnostics
+
+Set `diagnostics: true` in a run YAML to add columns to `runs.csv` and fields
+to `metrics.json`. The task σ minimum time uses all saved states and the first
+sample at the minimum. `task_rank_*` uses the numerical rank of the scaled
+task Jacobian. PIC's `pic_projector_rank_*` comes from the recorded null-space
+dimension over executed command intervals. The servo fields
+`servo_dls_sigma_min_unscaled` and `servo_dls_lambda2` in `traj.npz` use the
+unscaled solver Jacobian and index executed intervals.
+
+Joint velocity peaks use measured states. Torque peaks and saturation
+use executed intervals. `torque_saturation_*` measures commands against the
+saved reporting limits. `actuator_saturation_steps` counts the actual PIC
+clipping or the servo's native force-limit events. Existing tracking
+metrics retain their definitions.
+
+For archived runs, put `diagnostics: true` in an evaluation YAML and use
+the existing aggregation command.
+
+```bash
+python -B -m evaluation.aggregate results/my_batch --evaluation diagnostics.yaml \
+  --output results/my_batch_diagnostics/runs.csv
+```
+
+Archive diagnostics use the signals that were recorded. Servo DLS counts
+and the unscaled minimum can come from the saved controller summary.
+Fields that require newly logged signals are `NA` when those signals are
+unavailable.

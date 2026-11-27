@@ -15,7 +15,7 @@ import numpy as np
 import yaml
 
 from sim.robot import ROBOTS
-from evaluation.metrics import evaluate_saved_run
+from evaluation.metrics import DIAGNOSTIC_METRICS, evaluate_saved_run, joint_signal_peak
 from evaluation.run_artifacts import read_config, sha256, write_csv
 
 TRACKING_METRICS = (
@@ -149,8 +149,10 @@ def load_evaluation(path):
     if path is None:
         return {}
     cfg = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
-    if not isinstance(cfg, dict) or set(cfg) - {"goal_threshold_m", "tracking_thresholds"}:
-        raise ValueError("Evaluation YAML accepts goal_threshold_m and tracking_thresholds only")
+    if not isinstance(cfg, dict) or set(cfg) - {"goal_threshold_m", "tracking_thresholds", "diagnostics"}:
+        raise ValueError("Evaluation YAML accepts goal_threshold_m, tracking_thresholds and diagnostics")
+    if not isinstance(cfg.get("diagnostics", False), bool):
+        raise ValueError("diagnostics must be a boolean")
     thresholds = cfg.get("tracking_thresholds", {})
     if not isinstance(thresholds, dict) or set(thresholds) - set(TRACKING_METRICS):
         raise ValueError(f"Tracking thresholds must use saved metrics: {sorted(TRACKING_METRICS)}")
@@ -309,11 +311,13 @@ def summarize_run(start_id, directory, evaluation, *, recompute=False, window_ra
         if isinstance(status, str)
         else ("missing_status" if manifest_state == "available" else f"{manifest_state}_manifest")
     )
-    if status == "complete" and (recompute or row["metrics_status"] == "missing") and (
+    diagnostics = evaluation.get("diagnostics", False)
+    if status == "complete" and (recompute or diagnostics or row["metrics_status"] == "missing") and (
         "evaluation_schema" in manifest or "trajectory_sha256" in manifest or "artifact_sha256" in manifest
     ):
         try:
-            metrics = evaluate_saved_run(directory, manifest, window_radius_m=window_radius_m)
+            metrics = evaluate_saved_run(directory, manifest, window_radius_m=window_radius_m,
+                                         diagnostics=diagnostics)
             row["metrics_status"] = "recomputed"
         except (OSError, KeyError, ValueError, TypeError, EOFError, BadZipFile) as exc:
             metrics = {}
@@ -331,6 +335,9 @@ def summarize_run(start_id, directory, evaluation, *, recompute=False, window_ra
         row["pulse"] = json.dumps(pulse, sort_keys=True)
     for key in METRICS:
         row[key] = scalar(metrics, key, notes, boolean=(key == "domain_exit"))
+    # An ordinary metrics file already contains torque_saturation_fraction.
+    if diagnostics or "t_sigma_min_s" in metrics or "peak_abs_qd_rad_s" in metrics:
+        row.update({key: scalar(metrics, key, notes) for key in DIAGNOSTIC_METRICS})
     if row["sigma_min_start"] is None:
         row["sigma_min_start"] = scalar(manifest, "sigma_min_start", notes)
     row["finite"] = scalar(metrics, "finite", notes, boolean=True)
@@ -446,18 +453,9 @@ def observed_torque_peak(directory):
             t = tr["t"]
             n = len(t) - 1
             torque = tr["tau_applied"]
-            if (
-                t.ndim != 1
-                or n < 1
-                or not np.isfinite(t).all()
-                or np.any(np.diff(t) <= 0)
-                or torque.ndim != 2
-                or torque.shape[0] not in (n, n + 1)
-                or torque.shape[1] == 0
-                or not np.isfinite(torque[:n]).all()
-            ):
+            if t.ndim != 1 or n < 1 or not np.isfinite(t).all() or np.any(np.diff(t) <= 0):
                 return None
-            return float(np.abs(torque[:n]).max())
+            return joint_signal_peak(torque, (n, n + 1), n)
     except (OSError, ValueError, TypeError, KeyError, EOFError, BadZipFile):
         return None
 
@@ -722,8 +720,12 @@ def aggregate(batch_dir, *, starts=None, evaluation=None, output=None, barrier_m
         reports.append(report)
         if report["status"] == "evaluated":
             row["sampled_barrier_exit"] = report["paths"]["tcp"]["positive_samples_inside"] > 0
-    pulse_fields = (*PULSE_METRICS, "calibration_region", "calibration_status")
-    write_csv(path, (*FIELDS, *pulse_fields) if any("calibration_region" in row for row in rows) else FIELDS, rows)
+    fields = FIELDS
+    if any("calibration_region" in row for row in rows):
+        fields += (*PULSE_METRICS, "calibration_region", "calibration_status")
+    if cfg.get("diagnostics") or any("t_sigma_min_s" in row for row in rows):
+        fields += DIAGNOSTIC_METRICS
+    write_csv(path, fields, rows)
     path.with_name("barrier.json").write_text(
         json.dumps({"runs": reports}, indent=2, allow_nan=False) + "\n", encoding="utf-8"
     )
@@ -740,7 +742,7 @@ def main(argv=None):
         help="CSV with unique start_id,run_dir; default: batch_dir/starts.csv if present",
     )
     parser.add_argument(
-        "--evaluation", type=Path, help="YAML with explicit goal/tracking thresholds"
+        "--evaluation", type=Path, help="YAML with explicit goal/tracking thresholds or saved-signal diagnostics"
     )
     parser.add_argument(
         "--output", type=Path,

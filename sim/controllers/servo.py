@@ -39,6 +39,7 @@ def _run_source(
     pulses=(),
     observe_start=None,
     log_recovery=False,
+    log_diagnostics=False,
 ) -> dict:
     """Execute the native position servo from the resolved joint start.
 
@@ -94,6 +95,8 @@ def _run_source(
     dperp = np.zeros(N + 1)
     smin = np.full(N, np.inf)
     task_sigma = np.empty(N + 1)
+    task_rank = np.empty(N + 1, dtype=int) if log_diagnostics else None
+    dls_lam2 = np.empty(N) if log_diagnostics else None
     vscale = np.zeros(N)
     ncon = np.zeros(N, int)
     n_vel_scale = n_qdes_clip = n_damped = 0
@@ -115,7 +118,11 @@ def _run_source(
         if position_mode == "xyz":
             v_lin = v_lin - sp.k_perp * dp * emb.normal
         Jt, vt, oe = servo_task_rows(robot.jac(), R, tgt, v_lin, sp.k_rot, emb, position_mode)
-        task_sigma[k] = scaled_sigma_min(Jt[:, free], sp.sigma_rotation_length_m)
+        sigma = scaled_sigma_min(Jt[:, free], sp.sigma_rotation_length_m, with_rank=log_diagnostics)
+        if log_diagnostics:
+            task_sigma[k], task_rank[k] = sigma
+        else:
+            task_sigma[k] = sigma
         ori[k] = oe if tgt.mode != "pos" else float(np.linalg.norm(rot_error(R, R0)))
         return (q, qd_meas, Jt, vt)
 
@@ -127,6 +134,8 @@ def _run_source(
         vscale[k] = info["vel_scale"]
         n_vel_scale += info["vel_scale"] > 1.0
         n_damped += info["lam2"] > 0.0
+        if log_diagnostics:
+            dls_lam2[k] = info["lam2"]
         # Integrate the persistent target; resetting it to measured q changes the servo law.
         q_new = q_des + qd_cmd * sp.dt
         q_des = np.clip(q_new, lo, hi)
@@ -256,6 +265,8 @@ def _run_source(
         res["traj"].update(environment.trajectory(m, d))
     if QACC is not None:
         res["traj"].update(qacc=QACC, torque_saturated=np.any(sat, axis=1))
+    if log_diagnostics:
+        res["traj"].update(task_rank=task_rank, servo_dls_sigma_min_unscaled=smin, servo_dls_lambda2=dls_lam2)
     return res
 
 
@@ -276,4 +287,5 @@ def run(case, *, log_recovery=False):
         observe_start=case.observe_start,
         pulses=case.cfg["disturbance"]["pulses"] if case.cfg["disturbance"]["enabled"] else (),
         log_recovery=log_recovery,
+        log_diagnostics=case.cfg.get("diagnostics", False),
     )
