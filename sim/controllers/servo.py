@@ -3,6 +3,7 @@
 from __future__ import annotations
 import mujoco
 import numpy as np
+from evaluation.metrics import peak_torque_ratio
 from sim.ds import check_dims, ideal_rollout
 from sim.robot import (
     rot_error,
@@ -209,7 +210,7 @@ def _run_source(
         "max_abs_tau_applied_Nm": np.abs(TAU_APP).max(0).tolist(),
         "tau_doc_Nm": tau_doc.tolist(),
         "n_tau_doc_exceed_steps": int(np.sum(np.any(np.abs(TAU_APP) > tau_doc, axis=1))),
-        "peak_tau_ratio": float(np.max(np.abs(TAU_APP) / tau_doc)),
+        "peak_tau_ratio": peak_torque_ratio(TAU_APP, tau_doc),
         "gravity_ff": bool(gravity_ff),
         "qdes0_minus_q0_rad": (qdes0 - q0).tolist(),
         "min_limit_margin_pct": float(min((robot.limit_margin_pct(qq).min() for qq in Q))),

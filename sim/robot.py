@@ -697,6 +697,13 @@ def gravity_artifact_digest(payload):
     return sha256(json.dumps(payload, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
+HEADROOM_DEFAULTS = {
+    "torque_limit_mode": "uniform",
+    "headroom_k": 1.0,
+    "headroom_margin": 0.05,
+}
+
+
 PLANT_DEFAULTS = {
     "friction_enabled": True,
     "dof_frictionloss_scale": 1.0,
@@ -708,6 +715,7 @@ PLANT_DEFAULTS = {
     "servo_enforce_torque_limit": True,
     "synthetic_friction": None,
     "com_shift": None,
+    **HEADROOM_DEFAULTS,
 }
 FR3_REF = ("FR3", np.array([1.137, 1.137, 1.137, 1.137, 0.763, 0.44, 0.248]))
 
@@ -720,6 +728,10 @@ def resolve_plant(plant: dict | None) -> dict:
         raise ValueError(f"unknown plant keys {unknown}; allowed: {sorted(PLANT_DEFAULTS)}")
     out = {**PLANT_DEFAULTS, **plant}
     for k, v in out.items():
+        if k == "torque_limit_mode":
+            if v not in ("uniform", "headroom"):
+                raise ValueError("plant.torque_limit_mode must be uniform or headroom")
+            continue
         if k in ("servo_enforce_torque_limit", "friction_enabled"):
             if not isinstance(v, bool):
                 raise ValueError(f"plant.{k} must be true or false, got {v!r}")
@@ -737,12 +749,23 @@ def resolve_plant(plant: dict | None) -> dict:
                 v = {"link": str(v.get("link", "last")), "dxyz_m": [float(x) for x in v["dxyz_m"]]}
             out[k] = v
             continue
+        if k in ("headroom_k", "headroom_margin") and type(v) not in (int, float):
+            raise ValueError(f"plant.{k} must be a number")
         v = float(v)
         if not np.isfinite(v) or v < 0:
             raise ValueError(f"plant.{k} must be finite and >= 0, got {v}")
         if k in ("mass_scale", "inertia_scale", "torque_limit_scale") and v <= 0:
             raise ValueError(f"plant.{k} must be > 0, got {v}")
         out[k] = v
+    if out["headroom_k"] > 1.0:
+        raise ValueError("plant.headroom_k must be in [0, 1]")
+    if out["torque_limit_mode"] == "headroom":
+        if out["torque_limit_scale"] != 1.0:
+            raise ValueError("headroom requires plant.torque_limit_scale=1")
+        if not out["servo_enforce_torque_limit"]:
+            raise ValueError("headroom requires plant.servo_enforce_torque_limit=true")
+        if out["mass_scale"] != 1.0 or out["gravity_scale"] != 1.0 or out["com_shift"] is not None:
+            raise ValueError("headroom artifacts require the nominal mass, gravity and center of mass")
     return out
 
 
@@ -762,9 +785,47 @@ def torque_limit(robot_name: str, scale: float) -> np.ndarray:
     return TAU_MAX_DOC[robot_name][0] * float(scale)
 
 
+def load_gravity_artifact(robot):
+    path = gravity_artifact_path(robot.spec.name)
+    envelope = json.loads(path.read_text(encoding="utf-8"))
+    payload = envelope["data"]
+    if envelope["sha256"] != gravity_artifact_digest(payload):
+        raise ValueError(f"Gravity artifact hash mismatch: {path}")
+    if payload["version"] != 1 or payload["payload_kg"] != 0:
+        raise ValueError(f"Unsupported gravity artifact version or payload: {path}")
+    if payload["model"] != gravity_model_identity(robot):
+        raise ValueError(f"Gravity artifact does not match the current MJCF or lock angles: {path}")
+    nominal = torque_limit(robot.spec.name, 1.0)
+    worst = np.asarray(payload["worst_Nm"], dtype=float)
+    if (not np.array_equal(payload["nominal_Nm"], nominal) or worst.shape != nominal.shape
+            or not np.isfinite(worst).all() or np.any(worst < 0)):
+        raise ValueError(f"Invalid torque values in gravity artifact: {path}")
+    return payload, envelope["sha256"]
+
+
+def _plant_torque_limit(robot, plant):
+    nominal = torque_limit(robot.spec.name, plant["torque_limit_scale"])
+    if plant["torque_limit_mode"] == "uniform":
+        return nominal, None
+    artifact, digest = load_gravity_artifact(robot)
+    hold = (1.0 + plant["headroom_margin"]) * np.asarray(artifact["worst_Nm"])
+    invalid = np.flatnonzero(hold >= nominal)
+    if invalid.size:
+        details = ", ".join(f"{robot.spec.joints[j]} ({hold[j]:.6g} >= {nominal[j]:.6g} Nm)"
+                            for j in invalid)
+        raise ValueError(f"Headroom holding torque is at or above nominal torque: {details}")
+    limits = hold + plant["headroom_k"] * (nominal - hold)
+    return limits, {"sha256": digest, "holding_torque_Nm": hold.tolist()}
+
+
 def apply_plant(robot, plant: dict | None) -> dict:
     """Modify robot.model in memory; return the report. Call once per freshly built Robot."""
     p = resolve_plant(plant)
+    lim, headroom = _plant_torque_limit(robot, p)
+    requested = dict(p)
+    if headroom is None:
+        for key in HEADROOM_DEFAULTS.keys() - (plant or {}).keys():
+            del requested[key]
     m = robot.model
     nominal = {"gravity": m.opt.gravity.copy()}
     syn = None
@@ -801,7 +862,6 @@ def apply_plant(robot, plant: dict | None) -> dict:
         }
     # Refresh MuJoCo's derived constants after changing mass, inertia or COM.
     mujoco.mj_setConst(m, mujoco.MjData(m))
-    lim = torque_limit(robot.spec.name, p["torque_limit_scale"])
     if p["servo_enforce_torque_limit"]:
         sv = position_servo_map(robot)
         m.actuator_forcelimited[sv.act] = 1
@@ -809,8 +869,9 @@ def apply_plant(robot, plant: dict | None) -> dict:
         m.actuator_forcerange[sv.act, 1] = lim
     robot.friction_scale = eff_friction_scale
     return {
-        "requested": p,
+        "requested": requested,
         "nominal_gravity_m_s2": nominal["gravity"].tolist(),
+        **({"headroom": headroom} if headroom is not None else {}),
         "applied": {
             "friction_enabled": p["friction_enabled"],
             "effective_frictionloss_scale": eff_friction_scale,

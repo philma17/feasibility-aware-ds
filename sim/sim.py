@@ -16,9 +16,7 @@ from .robot import (
     multistart_ik,
     task_rows,
     task_sigma_min,
-    resolve_plant,
     apply_plant,
-    torque_limit,
     validate_position_mode,
     orientation_params,
     OrientParams,
@@ -100,7 +98,9 @@ def prepare_case(
     plant = dict(cfg.get("plant") or {})
     if friction_scale is not None:
         plant["dof_frictionloss_scale"] = float(friction_scale)
-    plant = resolve_plant(plant)
+    if (plant.get("torque_limit_mode") == "headroom" and cfg["controller"] == "pic"
+            and not cfg["pic"]["torque_limit"]["clip"]):
+        raise ValueError("headroom requires pic.torque_limit.clip=true")
     t = cfg["task"]
     fixed = t.get("fixed_joints_rad")
     robot = Robot(ROBOTS[name], fixed_joints_rad=fixed)
@@ -147,7 +147,7 @@ def prepare_case(
         tgt,
         x0,
         robot_nominal=robot_nominal,
-        tau_limit=torque_limit(robot.spec.name, plant["torque_limit_scale"]),
+        tau_limit=np.asarray(plant_report["applied"]["torque_limit_Nm"]),
         speed_factor=alpha,
         plant_report=plant_report,
         unsafe=scn["unsafe"],

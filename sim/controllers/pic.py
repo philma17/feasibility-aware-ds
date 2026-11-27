@@ -11,7 +11,7 @@ import numpy as np
 from sim.ds import check_dims, ideal_rollout
 from sim.robot import rot_error, plane_component, gravity_torque, scaled_sigma_min, TAU_MAX_DOC
 from sim.sim import Case, execute_intervals, first_contact_at
-from evaluation.metrics import tracking_metrics
+from evaluation.metrics import peak_torque_ratio, tracking_metrics
 from . import Command
 from sim.disturbance import TCPForceEnvironment
 
@@ -486,8 +486,8 @@ def _run_source(
             "clip_enabled": bool(clip),
             "max_abs_cmd_Nm": np.abs(TC).max(0).tolist(),
             "max_abs_applied_Nm": np.abs(TA).max(0).tolist(),
-            "peak_cmd_ratio": float(np.max(np.abs(TC) / tau_lim)),
-            "peak_applied_ratio": float(np.max(np.abs(TA) / tau_lim)),
+            "peak_cmd_ratio": peak_torque_ratio(TC, tau_lim),
+            "peak_applied_ratio": peak_torque_ratio(TA, tau_lim),
             "n_clip_steps": int(np.sum(np.any(clipped, axis=1))),
             "n_clip_per_joint": np.sum(clipped, axis=0).tolist(),
         },

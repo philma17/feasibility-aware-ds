@@ -4,6 +4,16 @@ from __future__ import annotations
 import numpy as np
 
 
+def peak_torque_ratio(torque, limits):
+    magnitude = np.abs(torque)
+    zero = np.asarray(limits) == 0
+    if np.any(magnitude[..., zero] > 0):
+        return None
+    ratios = np.zeros_like(magnitude, dtype=float)
+    np.divide(magnitude, limits, out=ratios, where=~zero)
+    return float(ratios.max())
+
+
 def arclength(P: np.ndarray) -> np.ndarray:
     seg = np.linalg.norm(np.diff(P, axis=0), axis=1)
     return np.concatenate([[0.0], np.cumsum(seg)])
@@ -318,7 +328,7 @@ def summarize_trajectory(tr, cfg, manifest, tracking=None, *, window_radius_m=No
                 metrics.update(torque_saturation_steps=int(saturated.sum()),
                                torque_saturation_fraction=float(saturated.mean()))
             else:
-                metrics["peak_applied_torque_ratio"] = float(np.max(np.abs(torque[:n]) / limits))
+                metrics["peak_applied_torque_ratio"] = peak_torque_ratio(torque[:n], limits)
 
     normalized = tr.get("Xn")
     domain = inputs.get("domain")

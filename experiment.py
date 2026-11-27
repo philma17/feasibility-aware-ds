@@ -17,7 +17,7 @@ import yaml
 from evaluation.metrics import evaluate_saved_run
 from evaluation.run_artifacts import sha256, write_json
 from sim.ds import ROOT, demo_files, input_path, model_catalog
-from sim.robot import MENAGERIE_DIR, ROBOTS
+from sim.robot import MENAGERIE_DIR, ROBOTS, gravity_artifact_path
 from sim.sim import build_case, replay_config
 from sim.starts import StartUnavailable
 from sim.controllers import pic, servo
@@ -101,6 +101,8 @@ def input_hashes(cfg):
         "vendor/S2NNDS/NNModels.py",
     ]
     spec = ROBOTS[cfg["robot"]]
+    if (cfg.get("plant") or {}).get("torque_limit_mode") == "headroom":
+        files.append(str(gravity_artifact_path(spec.name).relative_to(ROOT)))
     asset_dir = Path(MENAGERIE_DIR) / Path(spec.mjcf).parent
     files += [
         str(p.relative_to(ROOT))
