@@ -318,6 +318,26 @@ their own fields. The posture summary compares complete paired runs with
 matching settings. Goal success retains the experiment's final TCP distance
 criterion. The angular error is logged independently.
 
+The [Worm FR3 axis5 YAML](configs/pairing/worm_fr3_axis5.yaml) runs one
+complete 20 s pair with the TCP force off. Its acceptance thresholds are
+smoke-test values.
+
+```bash
+python -B main.py configs/pairing/worm_fr3_axis5.yaml --runs 1 --output results/worm-first-posture-pair
+```
+
+The other YAML examples are 4 ms smoke runs for
+[CShape with UR5e in position mode](configs/pairing/cshape_ur5e_pos_smoke.yaml),
+[GShape with FR3 in position mode](configs/pairing/gshape_fr3_pos_smoke.yaml),
+and [GShape with UR5e in axis5 mode](configs/pairing/gshape_ur5e_axis5_smoke.yaml).
+
+```bash
+python -B main.py configs/pairing/cshape_ur5e_pos_smoke.yaml --runs 1 --output results/cshape-ur5e-pos-smoke
+python -B main.py configs/pairing/gshape_fr3_pos_smoke.yaml --runs 1 --output results/gshape-fr3-pos-smoke
+python -B main.py configs/pairing/gshape_ur5e_axis5_smoke.yaml --runs 1 --output results/gshape-ur5e-axis5-smoke
+python -B -m unittest tests.test_starts.PosturePairSmokeTests tests.test_starts.PlacementSearchSmokeTests tests.test_starts.PostureDiagnosticsSmokeTests
+```
+
 ## Kinematic placement search
 
 Add `placement_search` to a copy of a run YAML and use the existing `--check`

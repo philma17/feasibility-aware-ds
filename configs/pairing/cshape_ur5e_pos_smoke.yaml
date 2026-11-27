@@ -1,0 +1,23 @@
+# Short positional pair. The threshold is a smoke-test value.
+model: LASA/CShape
+model_catalog: configs/models.yaml
+controller: servo
+robot: UR5e
+diagnostics: true
+pairing: {mode: posture, min_sigma_drop_fraction: 0.01, extra_ik_starts: 16}
+sim:
+  dt: 0.001
+  T_max: 0.004
+  success_frac: 0.01
+  n_starts: 16
+  seed: 73
+  start_criterion: closest_to_reference
+  ik: {}
+task:
+  mode: pos
+  center: [0.5, 0.0, 0.5]
+  L_m: 0.1
+  anchor: [0.0, 0.0]
+  plane: {e1: [1, 0, 0], e2: [0, 1, 0]}
+  orientation: none
+disturbance: {enabled: false, pulses: []}
