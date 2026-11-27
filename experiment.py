@@ -56,6 +56,7 @@ def load_config(path, overrides=()):
         "spatial",
         "multistart",
         "pairing",
+        "placement_search",
         "model_source",
         "time_rate",
         "ds_speed_factor",

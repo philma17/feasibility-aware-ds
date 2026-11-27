@@ -260,6 +260,40 @@ class PosturePairSmokeTests(unittest.TestCase):
                 np.testing.assert_array_equal(q0[label], q0["baseline"])
 
 
+class PlacementSearchSmokeTests(unittest.TestCase):
+    def test_smoke_placement_search_validates_sigma_beyond_the_first_waypoint(self):
+        cfg = load_config("configs/worm_axis5_pic.yaml", ["sim.n_starts=1", "sim.T_max=8.0"])
+        # Kinematic smoke-test values.
+        search = {"min_sigma_min": 0.01, "waypoints": 21, "max_joint_step_rad": 0.2,
+                  "candidates": [{"task": {"center": [10, 0, 0.5]}}, {}]}
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "search.yaml"
+            for label, threshold, expected in (("found", 0.01, 0), ("missing", 0.073, 1)):
+                output = root / label
+                config.write_text(yaml.safe_dump({
+                    **cfg, "placement_search": {**search, "min_sigma_min": threshold},
+                }))
+                self.assertEqual(main([str(config), "--check", "--output", str(output)]), expected)
+                report = json.loads((output / "placement_search.json").read_text())
+                self.assertEqual(report["candidates"][0]["status"], "invalid_start")
+                trial = report["candidates"][1]
+                self.assertFalse(list(output.rglob("traj.npz")))
+                if expected == 0:
+                    placed = load_config(output / "placement.yaml")
+                    self.assertNotIn("placement_search", placed)
+                    self.assertEqual(placed["task"]["center"], cfg["task"]["center"])
+                    self.assertEqual(trial["status"], "accepted")
+                    self.assertEqual(trial["waypoints_checked"], 21)
+                    self.assertGreaterEqual(trial["sigma_min_checked"], threshold)
+                else:
+                    self.assertFalse((output / "placement.yaml").exists())
+                    self.assertEqual(trial["status"], "below_sigma_threshold")
+                    self.assertGreater(trial["waypoints_checked"], 1)
+                    self.assertGreater(trial["sigma_min_start"], threshold)
+                    self.assertLess(trial["sigma_min_checked"], threshold)
+
+
 class PerturbationSmokeTests(unittest.TestCase):
     def test_smoke_perturbation_five_obstacle_green_calibration_and_replay(self):
         config = "configs/perturbation/five_obstacle_smoke.yaml"

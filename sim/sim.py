@@ -4,7 +4,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import mujoco
 import numpy as np
-from .ds import load_scenario
+from evaluation.metrics import resample_arclength
+from .ds import SPATIAL_DEFAULT, ideal_rollout, load_scenario, model_catalog
 from .fr3_variants import MASS_VARIANTS
 from .starts import StartProblem
 from .robot import (
@@ -13,6 +14,7 @@ from .robot import (
     IKParams,
     IKResult,
     Target,
+    ik_pose,
     multistart_ik,
     task_rows,
     task_sigma_min,
@@ -183,6 +185,91 @@ def build_case(cfg, friction_scale=None, speed_factor=None, *, start_id=None, st
     if cfg["controller"] == "pic":
         case.orient = orientation_params(case.robot, gain_q, cfg["task"])
     return case
+
+
+def _check_placement_path(case, problem, n_waypoints, min_sigma, max_step):
+    """Follow the ideal TCP path by seeding each IK solve from its predecessor."""
+    sp, robot = case.sp, case.robot
+    q = case.q_start
+    x = ideal_rollout(case.ds, case.x0_n, sp.dt, round(sp.T_max / sp.dt), case.rate)
+    path = np.vstack((case.p0_world, case.emb.to_world(x)))
+    waypoints = resample_arclength(path, n_waypoints)
+    tol = min(1e-9, sp.start_position_tol_m, sp.start_orientation_tol_rad)
+    sigmas = []
+    status = "accepted"
+    for index, target in enumerate(waypoints):
+        if index:
+            next_q, pe, oe = ik_pose(robot, target, case.tgt, q, tol=tol)
+            if pe >= sp.start_position_tol_m or oe >= sp.start_orientation_tol_rad or not problem.valid_candidate(next_q):
+                status = "invalid_waypoint"
+                break
+            if np.sqrt(robot.distance_squared(q, next_q)) > max_step:
+                status = "joint_step_exceeded"
+                break
+            q = next_q
+        sigma = problem.measure(q)[-1]
+        sigmas.append(sigma)
+        if sigma < min_sigma:
+            status = "below_sigma_threshold"
+            break
+    result = {
+        "status": status, "waypoints_checked": len(sigmas),
+        "sigma_min_start": sigmas[0], "sigma_min_checked": min(sigmas),
+    }
+    if status != "accepted":
+        result["failed_waypoint_index"] = index
+    return result
+
+
+def search_placement(cfg):
+    """Try the YAML placements in order and return the first passing resolved config."""
+    options = cfg["placement_search"]
+    if not isinstance(options, dict) or set(options) - {
+        "candidates", "min_sigma_min", "waypoints", "max_joint_step_rad",
+    }:
+        raise ValueError("Invalid placement_search fields")
+    n_waypoints = options.get("waypoints", 101)
+    min_sigma = options.get("min_sigma_min")
+    max_step = options.get("max_joint_step_rad", 0.25)
+    if type(n_waypoints) is not int or n_waypoints < 2:
+        raise ValueError("placement_search.waypoints must be an integer >= 2")
+    if type(min_sigma) not in (int, float) or not np.isfinite(min_sigma) or min_sigma < 0:
+        raise ValueError("placement_search.min_sigma_min must be finite and nonnegative")
+    if type(max_step) not in (int, float) or not np.isfinite(max_step) or max_step <= 0:
+        raise ValueError("placement_search.max_joint_step_rad must be finite and positive")
+    candidates = options.get("candidates")
+    if not isinstance(candidates, list) or not candidates:
+        raise ValueError("placement_search.candidates must be a nonempty list")
+    base = {key: value for key, value in cfg.items() if key != "placement_search"}
+    dim = model_catalog(cfg["model_catalog"])[cfg["model"]]["dimension"]
+    block = "task" if dim == 2 else "spatial"
+    fields = {"center", "plane", "anchor", "L_m", "out_of_plane_offset_m"} if dim == 2 else SPATIAL_DEFAULT.keys()
+    for candidate in candidates:
+        if not isinstance(candidate, dict) or set(candidate) - {block}:
+            raise ValueError(f"Each placement candidate must use the {block} block")
+        updates = candidate.get(block, {})
+        if not isinstance(updates, dict) or set(updates) - fields:
+            raise ValueError(f"Placement candidates accept {block} keys {sorted(fields)}")
+
+    report = {
+        "status": "no_placement_found", "waypoints": n_waypoints, "min_sigma_min": min_sigma,
+        "max_joint_step_rad": max_step, "candidates": [],
+    }
+    for index, candidate in enumerate(candidates):
+        placed = {**base, block: {**(base.get(block) or {}), **candidate.get(block, {})}}
+        try:
+            case = build_case(placed)
+            problem = case.starts or StartProblem(case, "start_000")
+            problem.from_angles(case.q_start)
+        except (ValueError, RuntimeError) as exc:
+            trial = {"status": "invalid_start", "reason": str(exc)}
+        else:
+            trial = _check_placement_path(case, problem, n_waypoints, min_sigma, max_step)
+        report["candidates"].append({"index": index, "placement": candidate, **trial})
+        if trial["status"] == "accepted":
+            report.update(status="found", selected_index=index)
+            return placed, report
+    return None, report
 
 
 def _legacy_start(case):

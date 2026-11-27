@@ -2,14 +2,18 @@
 
 import argparse
 from datetime import datetime, timezone
+import json
 from pathlib import Path
 import sys
 from uuid import uuid4
 
+import yaml
+
 import experiment
+from evaluation.run_artifacts import write_json
 from experiment import input_hashes, load_config
 from sim.ds import ROOT, input_path, model_catalog
-from sim.sim import build_case
+from sim.sim import build_case, search_placement
 from sim.batch import read_starts, run_batch
 
 
@@ -21,6 +25,23 @@ def list_models(catalog):
         paths = [package["checkpoint"], package["metadata"], *package["demos"]]
         missing = [p for p in paths if not input_path(p).is_file()]
         print(f"{name}: " + (f"missing local inputs: {missing}" if missing else "available"))
+
+
+def check_placement(cfg, output):
+    if output is not None and output.exists():
+        raise ValueError(f"Output directory already exists: {output}")
+    selected, report = search_placement(cfg)
+    if output is None:
+        print(json.dumps(report, indent=2), file=sys.stderr)
+        if selected is not None:
+            print(yaml.safe_dump(selected, sort_keys=False), end="")
+    else:
+        output.mkdir(parents=True, exist_ok=False)
+        write_json(output / "placement_search.json", report)
+        if selected is not None:
+            (output / "placement.yaml").write_text(yaml.safe_dump(selected, sort_keys=False), encoding="utf-8")
+        print(f"Placement search: {report['status']} ({output.resolve()})")
+    return 0 if selected is not None else 1
 
 
 def main(argv=None):
@@ -69,6 +90,11 @@ def main(argv=None):
         parser.error("a configuration is required unless --list-models is used")
     try:
         cfg = load_config(args.config, args.set)
+        if cfg.get("placement_search") is not None:
+            if not args.check or args.start_list:
+                raise ValueError("placement_search requires --check without --start-list")
+            input_hashes(cfg)
+            return check_placement(cfg, args.output)
         if cfg.get("pairing") is not None and (args.runs is None or args.start_list):
             raise ValueError("pairing requires a fresh batch with --runs")
         hashes = input_hashes(cfg)

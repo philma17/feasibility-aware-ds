@@ -317,3 +317,35 @@ gives zero. Historical servo solver and PIC translation diagnostics retain
 their own fields. The posture summary compares complete paired runs with
 matching settings. Goal success retains the experiment's final TCP distance
 criterion. The angular error is logged independently.
+
+## Kinematic placement search
+
+Add `placement_search` to a copy of a run YAML and use the existing `--check`
+entry point. Candidates use the existing planar `task` placement keys
+(`center`, `plane`, `anchor`, `L_m`, `out_of_plane_offset_m`) or the 3D
+`spatial` keys. An empty candidate tries the base placement.
+
+```yaml
+placement_search:
+  min_sigma_min: 0.01  # Smoke-test value in scaled task units.
+  waypoints: 101
+  max_joint_step_rad: 0.25
+  candidates:
+    - {}
+    - task: {center: [0.52, 0.0, 0.50]}
+```
+
+```bash
+python -B main.py worm-placement.yaml --check --output results/worm-placement
+```
+
+The search uses the configured `task.start` and ideal path through `sim.T_max`.
+It solves IK at uniformly spaced arc-length waypoints, using the previous
+solution as the next seed. A candidate passes if all sampled poses satisfy
+the start validity rules, the joint-step bound and the scaled σ minimum.
+The result covers the sampled kinematic sequence. Fresh batches will still
+draw their own starts. The first passing candidate is written as a runnable
+`placement.yaml`. `placement_search.json` records all attempts up to that
+candidate, with the minimum checked so far and the failure point where
+available. An exhausted search returns 1 and records `no_placement_found`.
+Without `--output`, the YAML goes to stdout and the report to stderr.
