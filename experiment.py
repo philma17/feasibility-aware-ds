@@ -19,7 +19,7 @@ from evaluation.run_artifacts import sha256, write_json
 from sim.ds import ROOT, demo_files, input_path, model_catalog
 from sim.robot import MENAGERIE_DIR, ROBOTS, gravity_artifact_path
 from sim.sim import build_case, replay_config
-from sim.starts import StartUnavailable
+from sim.starts import STATIC_UNHOLDABLE, StartUnavailable
 from sim.controllers import pic, servo
 
 
@@ -225,6 +225,9 @@ def run_single(cfg, output, *, hashes=None, command_line=None, start_id=None,
         else:
             case = build_case(cfg, start_id=start_id, start_row=start_row)
             row = case.starts.record(case.q_start) if start_row is None else dict(start_row)
+            if row["status"] == STATIC_UNHOLDABLE:
+                row["status"] = "valid"
+                row.pop("static_hold", None)
             save_start(row)
         manifest.update(
             robot_model={
@@ -285,7 +288,10 @@ def run_single(cfg, output, *, hashes=None, command_line=None, start_id=None,
         write_json(output / "manifest.json", manifest)
     except StartUnavailable as exc:
         save_start(dict(exc.row))
-        manifest.update(status=exc.row["status"], failure_stage="start_ik",
+        if exc.row["status"] == STATIC_UNHOLDABLE:
+            stage = "static_hold"
+            manifest.update(q_start_rad=exc.row["q_start_rad"], static_hold=exc.row["static_hold"])
+        manifest.update(status=exc.row["status"], failure_stage=stage,
                         wall_time_s=time.perf_counter() - started)
         write_json(output / "manifest.json", manifest)
         print(f"{exc.row['start_id']}: {exc}", file=sys.stderr)

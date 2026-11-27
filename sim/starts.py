@@ -6,10 +6,11 @@ from hashlib import sha256
 import mujoco
 import numpy as np
 
-from .robot import FR3, IKResult, mjcf_sha256, multistart_ik, scaled_sigma_min, servo_task_rows
+from .robot import FR3, IKResult, gravity_torque, mjcf_sha256, multistart_ik, scaled_sigma_min, servo_task_rows
 
 NO_IK = "keine gültige IK-Lösung gefunden"
 NO_PAIR = "kein ausreichend verschiedenes gültiges Paar gefunden"
+STATIC_UNHOLDABLE = "statisch nicht haltbar"
 
 
 class StartUnavailable(ValueError):
@@ -104,6 +105,21 @@ class StartProblem:
                        position_error_m=pe, orientation_error_rad=oe, sigma_min_start=sigma)
         return row
 
+    @staticmethod
+    def check_static_hold(case, start_id, start_row):
+        """Check the chosen physical start without searching for another pose."""
+        demand = np.abs(gravity_torque(case.robot, case.q_start))
+        exceeded = np.flatnonzero(demand > case.tau_limit)
+        if exceeded.size:
+            problem = case.starts or StartProblem(case, start_id)
+            row = problem.record(case.q_start) if start_row is None else dict(start_row)
+            row.update(status=STATIC_UNHOLDABLE, static_hold={
+                "gravity_abs_Nm": demand.tolist(),
+                "torque_limit_Nm": case.tau_limit.tolist(),
+                "exceeded_joints": [case.robot.spec.joints[j] for j in exceeded],
+            })
+            raise StartUnavailable(row)
+
     def from_angles(self, q):
         q = np.asarray(q, float)
         if not self.valid_candidate(q):
@@ -123,7 +139,7 @@ class StartProblem:
         self.seed = row["ik_seed"]
         if row["status"] in (NO_IK, NO_PAIR):
             raise StartUnavailable(row)
-        if row["status"] != "valid":
+        if row["status"] not in ("valid", STATIC_UNHOLDABLE):
             raise ValueError(f"Unknown saved start status: {row['status']!r}")
         if not np.array_equal(row["qd_start_rad_s"], np.zeros(self.robot.n)):
             raise ValueError("Only zero initial joint velocity is supported")

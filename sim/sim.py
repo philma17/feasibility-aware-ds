@@ -165,16 +165,17 @@ def build_case(cfg, friction_scale=None, speed_factor=None, *, start_id=None, st
     if start_row is not None:
         cfg = replay_config(cfg, start_row)
     case = prepare_case(cfg, friction_scale, speed_factor)
+    if start_id is None:
+        start = cfg["task"].get("start")
+        index = int(start.get("index", 0)) if isinstance(start, dict) else 0
+        start_id = start_row["start_id"] if start_row is not None else f"start_{index:03d}"
     if case.sp.start_criterion == "closest_to_reference" or start_row is not None:
-        if start_id is None:
-            start = cfg["task"].get("start")
-            index = int(start.get("index", 0)) if isinstance(start, dict) else 0
-            start_id = start_row["start_id"] if start_row is not None else f"start_{index:03d}"
         case.starts = StartProblem(case, start_id)
         ik = case.starts.solve() if start_row is None else case.starts.replay(start_row)
     else:
         ik = _legacy_start(case)
     case.ik, case.q_start = ik, ik.q.copy()
+    StartProblem.check_static_hold(case, start_id, start_row)
     gain_q = ik.q
     if start_row is not None and "orientation_gain_q_rad" in start_row:
         gain_q = np.asarray(start_row["orientation_gain_q_rad"], float)
