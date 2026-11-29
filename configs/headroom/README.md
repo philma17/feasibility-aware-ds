@@ -20,7 +20,7 @@ three largest sampled magnitudes seed a bounded Powell search, followed
 by local coordinate refinement. The artifact stores the largest feasible
 value observed for each joint across all four trials. The command also
 evaluates the nominal start and 20 indexed starts from each of
-`worm_axis5_pic` and `five_obstacle_pic` for each arm. All 21 starts per
+`worm_pic` and `five_obstacle_pic` for each arm. All 21 starts per
 config and robot were available and passed the contact and angle checks.
 
 ```bash
@@ -116,7 +116,7 @@ and after, as did a freshly planned nominal FR3/UR5e pair.
 
 ```bash
 replay_after=$(mktemp -d)
-python -B main.py configs/worm_axis5_pic.yaml --set sim.T_max=0.004 \
+python -B main.py configs/worm_pic.yaml --set sim.T_max=0.004 \
   --start-list results/verified-starts/batch/starts.json --start-id start_001 \
   --output "${replay_after}/replay"
 printf '%s  %s\n' \

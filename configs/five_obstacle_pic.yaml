@@ -1,8 +1,9 @@
-# Nominal FR3/Five Obstacle; source benchmark start and gains.
+# Nominal Five Obstacle, XYZ plus tool direction.
 model_source: pth
 # Use dx_n/dt = f_n(x_n); ps and vs remain model-normalization metadata.
 time_rate: 1.0
 ds_speed_factor: 1.0
+diagnostics: false
 robot: FR3
 sim:
   dt: 0.001
@@ -12,8 +13,11 @@ sim:
   k_rot: 5.0
   n_starts: 32  # IK candidates per TCP target, independent of --runs.
   seed: 0  # IK seed; separate from multistart.seed below.
-  start_criterion: max_sigma_margin
-  start_min_margin_pct: 5.0  # Preferred joint-limit margin; IK may fall back below it.
+  start_criterion: closest_to_reference
+  start_position_tol_m: 1.0e-6
+  start_orientation_tol_rad: 1.0e-6
+  sigma_rotation_length_m: 0.1
+  start_min_margin_pct: 5.0  # Preferred margin for legacy max_sigma_margin runs.
   ik:
     eps: 0.02
     lam_max: 0.05
@@ -39,8 +43,11 @@ task:
   - 0.0
   L_m: 0.1
   start: demo_mean
-  orientation: none
-  q_start_robot: FR3  # Use this vector for matching joint layouts; otherwise solve start IK.
+  orientation: axis5
+  orientation_gains: {K_r: 50.0, D_tilt: 5.0}  # Nm/rad and Nm s/rad in the two tilt directions.
+  tool_axis_local: [0.0, 0.0, 1.0]  # From the wrist along the attachment site +Z.
+  tool_direction_world: inward_plane_normal
+  q_start_robot: FR3  # Stored joint start for legacy position-only single runs.
   q_start_rad:
   - 0.0001392701517455879
   - 0.18456123940941815

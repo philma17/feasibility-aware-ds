@@ -1,4 +1,4 @@
-"""Plan reproducible TCP starts, call the single-run writer, and aggregate every attempt."""
+"""Plan reproducible starts, call the single-run writer, and aggregate every attempt."""
 
 from __future__ import annotations
 

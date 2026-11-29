@@ -19,9 +19,14 @@ python -B -m evaluation.plots results/example
 
 Use a new output directory for each run. Add `--runs N` for a seeded batch or
 `--set KEY=VALUE` to override a config value. Use the same experiment YAML for
-each robot by setting `--set robot=FR3_fixed_J2_J3`, for example. The shared
-configs use the stored joint start for the full FR3 joint layout and solve start
-IK for other layouts. Fresh batch starts use IK. A saved nominal start can also be replayed by either entry point.
+each robot by setting `--set robot=UR5e`, for example. The Five Obstacle PIC
+and Worm PIC YAMLs solve start IK with `closest_to_reference` and use
+XYZ plus tool direction by default. Pass `--set task.orientation=hold` for
+the 6D task or `--set diagnostics=true` for extra diagnostics. A saved nominal
+start can also be replayed by either entry point.
+
+The original position-only Five Obstacle and Worm PIC setups use
+`--set task.orientation=none --set sim.start_criterion=max_sigma_margin`.
 
 To plot one saved run from a batch, pass the batch folder and its start ID:
 
@@ -63,7 +68,7 @@ correction axis. Rotation about the tool axis generates zero orientation
 error and zero orientation-task damping. The independently configured PIC
 null-space joint damping and the physical joint damping still apply.
 
-In `configs/worm_axis5_pic.yaml`, the FR3 site is 0.107 m along link 7's +Z
+For Five Obstacle and Worm, the FR3 site is 0.107 m along link 7's +Z
 with identity site rotation. The direction from wrist to virtual tip is site
 +Z. On UR5e the same site +Z points along wrist 3's +Y toward the site at
 (0, 0.1, 0) m. `tool_direction_world: inward_plane_normal` targets the negative
@@ -100,12 +105,12 @@ its FK, limits, contacts and task against the current config before stepping.
 An unreachable target keeps its ID and gets no trajectory or goal failure.
 
 ```bash
-python -B main.py configs/worm_axis5_pic.yaml --output results/nominal
-python -B main.py configs/worm_axis5_pic.yaml --runs 2 --output results/nominal-batch
-python -B main.py configs/worm_axis5_pic.yaml --start-list results/nominal-batch/starts.json --start-id start_001 --output results/replay
-python -B main.py configs/worm_axis5_pic.yaml --runs 2 --set 'pairing={mode: posture, min_sigma_gap: 0.0001}' --output results/postures
-python -B main.py configs/worm_axis5_pic.yaml --runs 2 --set 'pairing={mode: lock, fixed_joints_rad: {fr3_joint5: 0.2}}' --output results/locks
-python -B main.py configs/worm_axis5_pic.yaml --runs 2 --set 'pairing={mode: robot}' --output results/robots
+python -B main.py configs/worm_pic.yaml --output results/nominal
+python -B main.py configs/worm_pic.yaml --runs 2 --output results/nominal-batch
+python -B main.py configs/worm_pic.yaml --start-list results/nominal-batch/starts.json --start-id start_001 --output results/replay
+python -B main.py configs/worm_pic.yaml --runs 2 --set 'pairing={mode: posture, min_sigma_gap: 0.0001}' --output results/postures
+python -B main.py configs/worm_pic.yaml --runs 2 --set 'pairing={mode: lock, fixed_joints_rad: {fr3_joint5: 0.2}}' --output results/locks
+python -B main.py configs/worm_pic.yaml --runs 2 --set 'pairing={mode: robot}' --output results/robots
 ```
 
 Use a fresh output directory. For a four-step smoke run append
@@ -260,7 +265,7 @@ Run any of the five settings on the same saved start with the existing
 
 ```bash
 for k in 1 0.5 0.25 0.1 0.05; do
-  python -B main.py configs/worm_axis5_pic.yaml \
+  python -B main.py configs/worm_pic.yaml \
     --set plant.torque_limit_mode=headroom \
     --set "plant.headroom_k=${k}" --set plant.headroom_margin=0.05 \
     --start-list results/verified-starts/batch/starts.json --start-id start_001 \

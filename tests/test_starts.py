@@ -49,7 +49,7 @@ class StartTests(unittest.TestCase):
                 self.assertIn(("fr3_link5_collision", "fr3_link7_collision"), pairs)
 
     def test_servo_centers_free_roll_in_rank_deficient_axis5(self):
-        cfg = load_config("configs/worm_axis5_pic.yaml", ["robot=FR3_fixed_J1_J3"])
+        cfg = load_config("configs/worm_pic.yaml", ["robot=FR3_fixed_J1_J3"])
         case = prepare_case(cfg)
         robot = case.robot
         q = robot.q_home
@@ -65,7 +65,7 @@ class StartTests(unittest.TestCase):
 
     def test_singular_angular_inertia_at_a_locked_start(self):
         for name in ("FR3_fixed_J5", "FR3_fixed_J3_J5_J7"):
-            cfg = load_config("configs/worm_axis5_pic.yaml", [f"robot={name}", "sim.n_starts=1"])
+            cfg = load_config("configs/worm_pic.yaml", [f"robot={name}", "sim.n_starts=1"])
             robot = Robot(ROBOTS[name])
             q = robot.reference_posture()
             p, R = robot.fk(q)
@@ -78,7 +78,7 @@ class StartTests(unittest.TestCase):
                 np.testing.assert_array_equal(build_case(cfg).q_start, q)
 
     def test_pairing_is_selected_by_yaml(self):
-        args = ["configs/worm_axis5_pic.yaml", "--set", "sim.n_starts=1", "--set", "sim.T_max=0.002",
+        args = ["configs/worm_pic.yaml", "--set", "sim.n_starts=1", "--set", "sim.T_max=0.002",
                 "--set", "pairing={mode: lock, fixed_joints_rad: {fr3_joint5: 0.2}}"]
         with TemporaryDirectory() as tmp:
             batch = Path(tmp) / "batch"
@@ -92,7 +92,7 @@ class StartTests(unittest.TestCase):
             self.assertEqual(free["q_start_full_rad"][4], 0.2)
 
     def test_batch_and_single_cli_replay_identical_trajectory(self):
-        args = ["configs/worm_axis5_pic.yaml", "--set", "sim.n_starts=1", "--set", "sim.T_max=0.002"]
+        args = ["configs/worm_pic.yaml", "--set", "sim.n_starts=1", "--set", "sim.T_max=0.002"]
         with TemporaryDirectory() as tmp:
             batch, replay = Path(tmp) / "batch", Path(tmp) / "replay"
             self.assertEqual(main([*args, "--runs", "1", "--output", str(batch)]), 0)
@@ -104,7 +104,7 @@ class StartTests(unittest.TestCase):
                     np.testing.assert_array_equal(a[field], b[field])
 
     def test_axis5_tilted_plane(self):
-        cfg = load_config("configs/worm_axis5_pic.yaml", ["sim.n_starts=1"])
+        cfg = load_config("configs/worm_pic.yaml", ["sim.n_starts=1"])
         cfg["task"]["plane"]["e2"] = [0, 1, 0.3]
         case = build_case(cfg)
         target = case.tgt
@@ -150,7 +150,7 @@ class StartTests(unittest.TestCase):
                 self.assertLess(abs(torque @ axis), 1e-9)
 
     def test_replay_validates_saved_state_without_ik(self):
-        cfg = start_config(load_config("configs/worm_axis5_pic.yaml", ["sim.n_starts=1"]), 2, 1)
+        cfg = start_config(load_config("configs/worm_pic.yaml", ["sim.n_starts=1"]), 2, 1)
         case = build_case(cfg)
         row = case.starts.record(case.q_start)
         self.assertEqual(row["start_id"], "start_001")
@@ -167,7 +167,7 @@ class StartTests(unittest.TestCase):
                 build_case(moved, start_row=row)
 
     def test_no_replacement_and_missing_pair(self):
-        cfg = load_config("configs/worm_axis5_pic.yaml", ["sim.n_starts=1"])
+        cfg = load_config("configs/worm_pic.yaml", ["sim.n_starts=1"])
         case = build_case(cfg, start_id="s")
         self.assertEqual(case.starts.lower_sigma(case.ik, 0.01)["status"], NO_PAIR)
         cfg["task"]["center"][0] = 10
@@ -176,7 +176,7 @@ class StartTests(unittest.TestCase):
         self.assertEqual((failed.exception.row["start_id"], failed.exception.row["status"]), ("s", NO_IK))
 
     def test_prescribed_lock_and_task_rank(self):
-        cfg = load_config("configs/worm_axis5_pic.yaml", ["sim.n_starts=1"])
+        cfg = load_config("configs/worm_pic.yaml", ["sim.n_starts=1"])
         with self.assertRaisesRegex(ValueError, "lock angle"):
             comparison_configs(cfg, "lock", ("fr3_joint5", 9.0))
         pair = plan_pair(comparison_configs(cfg, "lock", ("fr3_joint5", 0.2)), "s", "lock", None)
@@ -187,7 +187,9 @@ class StartTests(unittest.TestCase):
         self.assertAlmostEqual(scaled_sigma_min(np.eye(5), 0.1), 0.1)
 
     def test_original_max_sigma_margin_and_bounded_angles(self):
-        cfg = start_config(load_config("configs/worm_pic.yaml", ["sim.n_starts=6"]), 2, 0)
+        cfg = start_config(load_config("configs/worm_pic.yaml", [
+            "sim.n_starts=6", "sim.start_criterion=max_sigma_margin", "task.orientation=none",
+        ]), 2, 0)
         # Recorded before the changes on c9c1af0, MuJoCo 3.16.0.
         expected = [-0.005666887692003158, -0.24926547791684775, -0.005870037878680272,
                     -2.086161664817612, -0.0013288164914594816, 1.2186386361548023, -0.7853]
@@ -223,7 +225,7 @@ class StartTests(unittest.TestCase):
 
 class PosturePairSmokeTests(unittest.TestCase):
     def test_smoke_alternative_budget_preserves_nominal_q0_and_reports_a_rejected_pair(self):
-        cfg = load_config("configs/worm_axis5_pic.yaml", ["sim.n_starts=1", "sim.T_max=0.004"])
+        cfg = load_config("configs/worm_pic.yaml", ["sim.n_starts=1", "sim.T_max=0.004"])
         # Smoke-test values, not experimental acceptance thresholds.
         acceptance = {"mode": "posture", "min_sigma_drop_fraction": 0.1, "max_sigma_min": 0.06}
         cases = (
@@ -263,7 +265,7 @@ class PosturePairSmokeTests(unittest.TestCase):
 
 class PlacementSearchSmokeTests(unittest.TestCase):
     def test_smoke_placement_search_validates_sigma_beyond_the_first_waypoint(self):
-        cfg = load_config("configs/worm_axis5_pic.yaml", ["sim.n_starts=1", "sim.T_max=8.0"])
+        cfg = load_config("configs/worm_pic.yaml", ["sim.n_starts=1", "sim.T_max=8.0"])
         # Kinematic smoke-test values.
         search = {"min_sigma_min": 0.01, "waypoints": 21, "max_joint_step_rad": 0.2,
                   "candidates": [{"task": {"center": [10, 0, 0.5]}}, {}]}
@@ -302,7 +304,7 @@ class PostureDiagnosticsSmokeTests(unittest.TestCase):
             for controller in ("pic", "servo"):
                 with self.subTest(controller=controller):
                     config, output = root / f"{controller}.yaml", root / controller
-                    cfg = load_config("configs/worm_axis5_pic.yaml", [
+                    cfg = load_config("configs/worm_pic.yaml", [
                         f"controller={controller}", "sim.n_starts=1", "sim.T_max=0.004",
                         "sim.ik.eps=1.0",  # Smoke-test value that activates servo DLS.
                     ])
@@ -371,7 +373,7 @@ class PerturbationSmokeTests(unittest.TestCase):
             for orientation in ("none", "axis5"):
                 for controller in ("pic", "servo"):
                     with self.subTest(robot=robot, orientation=orientation, controller=controller):
-                        cfg = load_config("configs/worm_axis5_pic.yaml", [
+                        cfg = load_config("configs/worm_pic.yaml", [
                             f"robot={robot}", f"task.orientation={orientation}", f"controller={controller}",
                             "sim.T_max=0.04", "perturbation.enabled=true",
                             "perturbation.trigger={time_s: 0.005}",
@@ -396,7 +398,7 @@ class PerturbationSmokeTests(unittest.TestCase):
                             self.assertGreater(metrics["recovery_max_deflection_m"], 0)
 
     def test_smoke_perturbation_box_only_and_unavailable_green(self):
-        cfg = load_config("configs/worm_axis5_pic.yaml", [
+        cfg = load_config("configs/worm_pic.yaml", [
             "sim.T_max=0.06", "perturbation.enabled=true", "perturbation.trigger={time_s: 0.01}",
             "perturbation.direction={mode: nearest_x}", "perturbation.duration_s=0.025",
             "perturbation.barrier_checkpoint=missing-local-barrier/model_b.pth",
@@ -422,7 +424,7 @@ class PerturbationSmokeTests(unittest.TestCase):
 
 class HeadroomSmokeTests(unittest.TestCase):
     def test_smoke_headroom_k1_start_001_matches_uniform(self):
-        cfg = start_config(load_config("configs/worm_axis5_pic.yaml", ["sim.T_max=0.004"]), 2, 1)
+        cfg = start_config(load_config("configs/worm_pic.yaml", ["sim.T_max=0.004"]), 2, 1)
         case = build_case(cfg)
         row = case.starts.record(case.q_start)
         self.assertEqual(row["start_id"], "start_001")
@@ -463,7 +465,7 @@ class HeadroomSmokeTests(unittest.TestCase):
                      "worst": artifact["worst_q_rad"][limiting_joint]}
             for label, q in poses.items():
                 with self.subTest(robot=name, pose=label):
-                    cfg = load_config("configs/worm_axis5_pic.yaml")
+                    cfg = load_config("configs/worm_pic.yaml")
                     cfg["robot"] = name
                     cfg["task"].update(orientation="none", q_start_rad=q, q_start_robot=name)
                     if locks is not None:
@@ -491,7 +493,7 @@ class HeadroomSmokeTests(unittest.TestCase):
                     self.assertLess(drift_mm, 1.0)
 
     def test_smoke_static_start_status_preserves_selected_pose(self):
-        cfg = start_config(load_config("configs/worm_axis5_pic.yaml", ["sim.T_max=0.004"]), 2, 1)
+        cfg = start_config(load_config("configs/worm_pic.yaml", ["sim.T_max=0.004"]), 2, 1)
         nominal = build_case(cfg)
         row = nominal.starts.record(nominal.q_start)
         cfg["plant"]["torque_limit_scale"] = 0.001
@@ -520,11 +522,11 @@ class HeadroomSmokeTests(unittest.TestCase):
             ({"torque_limit_scale": 0.5}, "torque_limit_scale=1"),
         ):
             with self.subTest(plant=changes):
-                cfg = load_config("configs/worm_axis5_pic.yaml")
+                cfg = load_config("configs/worm_pic.yaml")
                 cfg["plant"].update(torque_limit_mode="headroom", **changes)
                 with self.assertRaisesRegex(ValueError, message):
                     prepare_case(cfg)
-        cfg = load_config("configs/worm_axis5_pic.yaml", ["robot=FR3_fixed_J6"])
+        cfg = load_config("configs/worm_pic.yaml", ["robot=FR3_fixed_J6"])
         cfg["plant"]["torque_limit_mode"] = "headroom"
         with self.assertRaisesRegex(ValueError, "MJCF or lock angles"):
             prepare_case(cfg)

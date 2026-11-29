@@ -91,7 +91,7 @@ def _gravity_at_config_starts(name, locks):
     from sim.starts import StartProblem, StartUnavailable
 
     comparisons = {}
-    for config in ("worm_axis5_pic", "five_obstacle_pic"):
+    for config in ("worm_pic", "five_obstacle_pic"):
         cfg = load_config(f"configs/{config}.yaml")
         cfg["robot"] = name
         if locks is not None:
