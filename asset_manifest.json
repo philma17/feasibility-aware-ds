@@ -946,8 +946,8 @@
       "role": "robot_asset",
       "versioned": true,
       "source": "See vendor/franka_fr3/SOURCE.txt",
-      "bytes": 8731,
-      "sha256": "b9f7cc09b30f4e5c298213c2cfd4817e28049dc39c794d1996a5ed641766e549"
+      "bytes": 8815,
+      "sha256": "ba690313c0320d8595910b0a0a092b8619b4e6b8f1c8b53778f8e34b6e1bf6e1"
     },
     {
       "path": "vendor/franka_fr3/fr3_fixed_j4.xml",
@@ -955,15 +955,15 @@
       "versioned": true,
       "source": "See vendor/franka_fr3/SOURCE.txt",
       "bytes": 8867,
-      "sha256": "880a763ae90d9e8b063f69274b769e7c4dd0b6c3dbdc0c03e2cbbe87a630ec09"
+      "sha256": "c181c62068d6aa7d1bcf86fd55a29d528328c14ed77f8f55c64daea45df39bd3"
     },
     {
       "path": "vendor/franka_fr3/fr3_fixed_j6.xml",
       "role": "robot_asset",
       "versioned": true,
       "source": "See vendor/franka_fr3/SOURCE.txt",
-      "bytes": 8806,
-      "sha256": "670cc71a1371f51282dc265eccde215074d4185c19890836c1a3b1ff9cc0ba73"
+      "bytes": 8804,
+      "sha256": "548ecbd984b6d34e44d15f407a1b85d10c6ff389b0874dd6aaf298c7039cb889"
     },
     {
       "path": "vendor/franka_fr3/fr3_fixed_j7.xml",

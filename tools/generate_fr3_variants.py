@@ -13,7 +13,7 @@ import xml.etree.ElementTree as ET
 import mujoco
 import numpy as np
 
-from sim.fr3_variants import FIXED_VARIANTS, MASS_VARIANTS
+from sim.fr3_variants import FIXED_ANGLE_OVERRIDES_RAD, FIXED_VARIANTS, MASS_VARIANTS
 
 
 MODEL_DIR = Path(__file__).resolve().parents[1] / "vendor" / "franka_fr3"
@@ -36,12 +36,16 @@ def preserve_self_contacts(text, locked):
 
 
 def fixed_xml(source, model, name, locked):
-    """Bake hinge midpoint rotations about their local anchors before removal."""
+    """Bake fixed hinge rotations about their local anchors before removal."""
     text = source.replace('model="fr3"', f'model="{name}"', 1)
+    fixed_angles = FIXED_ANGLE_OVERRIDES_RAD.get(name, {})
     for number in locked:
         joint = f"fr3_joint{number}"
         jid = model.joint(joint).id
-        angle = float(model.jnt_range[jid].mean() - model.qpos0[model.jnt_qposadr[jid]])
+        lock_angle = fixed_angles.get(number, float(model.jnt_range[jid].mean()))
+        if not model.jnt_range[jid, 0] <= lock_angle <= model.jnt_range[jid, 1]:
+            raise ValueError(f"{name}: lock angle outside model limits: {joint}={lock_angle}")
+        angle = lock_angle - model.qpos0[model.jnt_qposadr[jid]]
         if angle != 0:
             bid = int(model.jnt_bodyid[jid])
             delta, quat, matrix = np.zeros(4), np.zeros(4), np.zeros(9)

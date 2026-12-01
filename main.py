@@ -106,7 +106,12 @@ def main(argv=None):
         if args.check:
             case = build_case(cfg, **replay)
             print(f"Ready: {cfg['model']} / {cfg['robot']} / {cfg['controller']}")
-            print(f"Start FK error: {case.ik.pos_err:.9g} m; no simulation steps executed")
+            if case.ik is not None:
+                print(f"Start FK error: {case.ik.pos_err:.9g} m; no simulation steps executed")
+            elif case.q_start is None:
+                print(f"Home and TCP target validated: {case.p0_world.tolist()}; no simulation steps executed")
+            else:
+                print("Saved handoff validated; no simulation steps executed")
             for warning in case.scenario["warnings"]:
                 print(f"Scenario warning: {warning}")
             return 0

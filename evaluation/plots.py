@@ -144,7 +144,7 @@ def experiment_setting(cfg):
         )
     )
     nominal = nominal and p["synthetic_friction"] is None and p["com_shift"] is None
-    nominal = nominal and not cfg["disturbance"]["enabled"] and cfg.get("ds_speed_factor", 1) == 1
+    nominal = nominal and not cfg["disturbance"]["enabled"]
     return "Nominal" if nominal else "Configured"
 
 
@@ -312,15 +312,16 @@ def post_pulse_ideal_rollout(run):
 
     scenario = load_scenario(run["cfg"])
     dt = float(run["cfg"]["sim"]["dt"])
-    rate = scenario["rate"] * run["cfg"].get("ds_speed_factor", 1.0)
-    # Check the integration against the original saved ideal path before re-anchoring.
+    # Older archives can contain an ideal path integrated at a different rate.
     original = scenario["emb"].to_world(ideal_rollout(
-        scenario["ds"], scenario["x0"], dt, len(t) - 1, rate
+        scenario["ds"], scenario["x0"], dt, len(t) - 1
     ))
-    if not np.array_equal(original, run["ideal_world"]):
+    reproduced = np.array_equal(original, run["ideal_world"])
+    recorded_rate = run["manifest"].get("normalization", {}).get("rate_per_s", 1.0)
+    if not reproduced and recorded_rate == 1.0:
         raise ValueError("DS integration does not reproduce the saved original ideal rollout")
     n_steps = int(np.floor((t[-1] - end_s) / dt + 1e-9))
-    world, x0 = restart_ideal(scenario["ds"], run["embedding"], point, dt, n_steps, rate)
+    world, x0 = restart_ideal(scenario["ds"], run["embedding"], point, dt, n_steps)
     axes = run["displayed_axes"]
     metadata = {
         "state_source": prefix + "P",
@@ -332,9 +333,9 @@ def post_pulse_ideal_rollout(run):
         "initial_world_position_m": world[0].tolist(),
         "start_xy_error_mm": float(1000 * np.max(np.abs(world[0, axes] - point[axes]))),
         "dt_s": dt,
-        "rate_per_s": rate,
+        "rate_per_s": 1.0,
         "n_steps": n_steps,
-        "original_rollout_reproduced": True,
+        "original_rollout_reproduced": reproduced,
     }
     return world, metadata
 

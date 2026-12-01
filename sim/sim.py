@@ -7,7 +7,7 @@ import numpy as np
 from evaluation.metrics import resample_arclength
 from .ds import SPATIAL_DEFAULT, ideal_rollout, load_scenario, model_catalog
 from .fr3_variants import MASS_VARIANTS
-from .starts import StartProblem
+from .starts import OUTSIDE_X0, StartProblem, StartUnavailable, initialization_settings, x0_margin_m
 from .robot import (
     Robot,
     ROBOTS,
@@ -41,11 +41,34 @@ class SimParams:
     start_orientation_tol_rad: float = 1e-6
     sigma_rotation_length_m: float = 1.0
     ik: IKParams = field(default_factory=IKParams)
+    termination: str = "time_limit"
+    goal_settle_speed_m_s: float = 0.0001
+    goal_settle_hold_s: float = 1.0
+
+    @property
+    def goal_settle_steps(self):
+        return max(1, int(np.ceil(np.nextafter(self.goal_settle_hold_s / self.dt, -np.inf))))
+
+
+def termination_mode(cfg):
+    default = "goal_entry" if cfg.get("failure_analysis", False) else "time_limit"
+    settings = cfg["sim"]
+    mode = settings.get("termination", default)
+    if mode not in ("goal_entry", "goal_settled", "time_limit"):
+        raise ValueError("sim.termination must be goal_entry, goal_settled or time_limit")
+    speed = settings.get("goal_settle_speed_m_s", SimParams.goal_settle_speed_m_s)
+    if type(speed) not in (int, float) or not np.isfinite(speed) or speed < 0:
+        raise ValueError("sim.goal_settle_speed_m_s must be finite and nonnegative")
+    hold = settings.get("goal_settle_hold_s", SimParams.goal_settle_hold_s)
+    if type(hold) not in (int, float) or not np.isfinite(hold) or hold <= 0:
+        raise ValueError("sim.goal_settle_hold_s must be finite and positive")
+    return mode
 
 
 def sim_params(cfg):
     values = dict(cfg["sim"])
     values.pop("clear_every", None)  # Retained in resolved YAML for legacy run hashes.
+    values["termination"] = termination_mode(cfg)
     return SimParams(ik=IKParams(**values.pop("ik")), **values)
 
 
@@ -57,7 +80,6 @@ class Case:
     robot: Robot
     ds: object
     sc: object
-    rate: float
     sp: object
     emb: object
     tgt: Target
@@ -66,7 +88,6 @@ class Case:
     ik: IKResult | None = None
     robot_nominal: Robot | None = None
     tau_limit: np.ndarray | None = None
-    speed_factor: float = 1.0
     plant_report: dict | None = None
     unsafe: object = None
     scenario: dict | None = None
@@ -75,21 +96,48 @@ class Case:
     position_mode: str = "xyz"
     starts: StartProblem | None = None
     initial_state: dict | None = None
+    qd_start: np.ndarray | None = None
+    approach: dict | None = None
+
+    def set_start(self, start_id, q, *, qd=None, start_row=None):
+        self.q_start = np.asarray(q, float).copy()
+        self.qd_start = np.zeros_like(self.q_start) if qd is None else np.asarray(qd, float).copy()
+        if self.cfg.get("failure_analysis") or "initialization" in self.cfg:
+            problem = self.starts or StartProblem(self, start_id)
+            p, _ = self.robot.fk(self.q_start)
+            x, _ = self.emb.to_plane(p)
+            if not problem.in_initial_set(x):
+                row = problem.record(self.q_start, qd=self.qd_start) if start_row is None else dict(start_row)
+                row.update(status=OUTSIDE_X0, x0_margin_m=x0_margin_m(self.scenario, x))
+                raise StartUnavailable(row)
+        StartProblem.check_static_hold(self, start_id, start_row)
+        if self.cfg["controller"] == "pic":
+            gain_q = self.q_start
+            if start_row is not None and "orientation_gain_q_rad" in start_row:
+                gain_q = np.asarray(start_row["orientation_gain_q_rad"], float)
+                self.starts.from_angles(gain_q)
+            self.orient = orientation_params(self.robot, gain_q, self.cfg["task"])
 
     def observe_start(self, q, qd, tcp):
         """Capture state zero from the controller before it issues the first command."""
-        if not np.array_equal(q, self.q_start) or np.any(qd != 0):
+        expected_qd = np.zeros_like(q) if self.qd_start is None else self.qd_start
+        if not np.array_equal(q, self.q_start) or not np.array_equal(qd, expected_qd):
             raise ValueError("Controller did not initialize at the resolved start")
         state = {"q_rad": q.tolist(), "qd_rad_s": qd.tolist(), "tcp_m": tcp.tolist()}
+        if self.cfg.get("failure_analysis") or "initialization" in self.cfg:
+            x, _ = self.emb.to_plane(tcp)
+            state.update(position_error_m=float(np.linalg.norm(self.p0_world - tcp)),
+                         x0_margin_m=x0_margin_m(self.scenario, x))
         if self.starts is not None:
             state["effective_fixed_joints_rad"] = self.robot.effective_locks(q)
         self.initial_state = state
 
 
 def prepare_case(
-    cfg: dict, friction_scale: float | None = None, speed_factor: float | None = None,
+    cfg: dict, friction_scale: float | None = None,
 ) -> Case:
     """Resolve the plant and Cartesian task, before choosing a joint posture."""
+    approach = initialization_settings(cfg)
     name = cfg["robot"]
     if name not in ROBOTS:
         raise ValueError(f"unknown robot {name!r}; registered: {sorted(ROBOTS)}")
@@ -109,12 +157,8 @@ def prepare_case(
     plant_report = apply_plant(robot, plant)
     # Same selected MJCF, but without the plant perturbations.
     robot_nominal = Robot(ROBOTS[name], fixed_joints_rad=fixed)
-    alpha = float(cfg.get("ds_speed_factor", 1.0) if speed_factor is None else speed_factor)
-    if not (np.isfinite(alpha) and alpha > 0):
-        raise ValueError(f"ds_speed_factor must be finite and > 0, got {alpha}")
     scn = load_scenario(cfg)
     ds, sc, emb, x0 = (scn["ds"], scn["sc"], scn["emb"], scn["x0"])
-    rate = scn["rate"] * alpha
     sp = sim_params(cfg)
     if not np.isfinite(sp.dt) or sp.dt <= 0:
         raise ValueError(f"sim.dt must be finite and positive, got {sp.dt}")
@@ -143,47 +187,53 @@ def prepare_case(
         robot,
         ds,
         sc,
-        rate,
         sp,
         emb,
         tgt,
         x0,
         robot_nominal=robot_nominal,
         tau_limit=np.asarray(plant_report["applied"]["torque_limit_Nm"]),
-        speed_factor=alpha,
         plant_report=plant_report,
         unsafe=scn["unsafe"],
         scenario=scn,
         p0_world=np.asarray(p0, float).copy(),
         position_mode=position_mode,
+        approach=approach,
     )
 
 
 def replay_config(cfg, row):
-    return {**cfg, "task": {**cfg["task"], "start": {"x0": row["x0_n"]}}}
+    cfg = {**cfg, "task": {**cfg["task"], "start": {"x0": row["x0_n"]}}}
+    if row.get("version") == 2:
+        report = row.get("initialization")
+        settings = report.get("settings") if isinstance(report, dict) else None
+        if not isinstance(settings, dict) or settings.get("mode") != "approach":
+            raise ValueError("Start row version 2 requires approach settings")
+        cfg["initialization"] = settings
+    elif row.get("version") == 1 and ("initialization" in cfg or cfg.get("failure_analysis")):
+        cfg["initialization"] = {"mode": "direct_ik"}
+    return cfg
 
 
-def build_case(cfg, friction_scale=None, speed_factor=None, *, start_id=None, start_row=None):
+def build_case(cfg, friction_scale=None, *, start_id=None, start_row=None):
     if start_row is not None:
         cfg = replay_config(cfg, start_row)
-    case = prepare_case(cfg, friction_scale, speed_factor)
+    case = prepare_case(cfg, friction_scale)
     if start_id is None:
         start = cfg["task"].get("start")
         index = int(start.get("index", 0)) if isinstance(start, dict) else 0
         start_id = start_row["start_id"] if start_row is not None else f"start_{index:03d}"
-    if case.sp.start_criterion == "closest_to_reference" or start_row is not None:
+    if case.approach is not None or case.sp.start_criterion == "closest_to_reference" or start_row is not None:
         case.starts = StartProblem(case, start_id)
+        if case.approach is not None and start_row is None:
+            return case
         ik = case.starts.solve() if start_row is None else case.starts.replay(start_row)
     else:
         ik = _legacy_start(case)
-    case.ik, case.q_start = ik, ik.q.copy()
-    StartProblem.check_static_hold(case, start_id, start_row)
-    gain_q = ik.q
-    if start_row is not None and "orientation_gain_q_rad" in start_row:
-        gain_q = np.asarray(start_row["orientation_gain_q_rad"], float)
-        case.starts.from_angles(gain_q)
-    if cfg["controller"] == "pic":
-        case.orient = orientation_params(case.robot, gain_q, cfg["task"])
+    if case.approach is None:
+        case.ik = ik
+    qd = None if start_row is None else start_row["qd_start_rad_s"]
+    case.set_start(start_id, ik.q, qd=qd, start_row=start_row)
     return case
 
 
@@ -191,7 +241,7 @@ def _check_placement_path(case, problem, n_waypoints, min_sigma, max_step):
     """Follow the ideal TCP path by seeding each IK solve from its predecessor."""
     sp, robot = case.sp, case.robot
     q = case.q_start
-    x = ideal_rollout(case.ds, case.x0_n, sp.dt, round(sp.T_max / sp.dt), case.rate)
+    x = ideal_rollout(case.ds, case.x0_n, sp.dt, round(sp.T_max / sp.dt))
     path = np.vstack((case.p0_world, case.emb.to_world(x)))
     waypoints = resample_arclength(path, n_waypoints)
     tol = min(1e-9, sp.start_position_tol_m, sp.start_orientation_tol_rad)
@@ -258,7 +308,10 @@ def search_placement(cfg):
     for index, candidate in enumerate(candidates):
         placed = {**base, block: {**(base.get(block) or {}), **candidate.get(block, {})}}
         try:
-            case = build_case(placed)
+            check_cfg = placed
+            if initialization_settings(placed) is not None:
+                check_cfg = {**placed, "initialization": {"mode": "direct_ik"}}
+            case = build_case(check_cfg)
             problem = case.starts or StartProblem(case, "start_000")
             problem.from_angles(case.q_start)
         except (ValueError, RuntimeError) as exc:
@@ -344,6 +397,37 @@ def first_contact_at(model, data, time_s):
     }
 
 
+def goal_stop(sp, positions, goal, radius, *, ideal, velocity):
+    if sp.termination == "goal_entry":
+        def stop(k, _):
+            if np.linalg.norm(positions[k] - goal, axis=-1) < radius:
+                return "goal_entry"
+
+        return stop
+    if sp.termination != "goal_settled" or sp.goal_settle_hold_s > sp.T_max:
+        return None
+
+    ideal_entries = np.flatnonzero(np.linalg.norm(ideal - goal, axis=1) < radius)
+    if not len(ideal_entries):
+        return None
+    first_ideal = ideal_entries[0]
+    hold_steps = sp.goal_settle_steps
+    settled_since = None
+
+    def stop(k, _):
+        nonlocal settled_since
+        if not (np.linalg.norm(positions[k] - goal) < radius
+                and np.linalg.norm(velocity[k]) <= sp.goal_settle_speed_m_s):
+            settled_since = None
+            return None
+        if settled_since is None:
+            settled_since = k
+        if k >= first_ideal and k - settled_since >= hold_steps:
+            return "goal_settled"
+
+    return stop
+
+
 def execute_intervals(
     model,
     data,
@@ -351,12 +435,13 @@ def execute_intervals(
     *,
     observe,
     command,
-    after_step,
+    after_step=None,
     n_substeps=1,
     forward_before_observe=False,
     environment=None,
+    stop=None,
 ):
-    """Record N+1 states and apply N typed commands, each held for n_substeps.
+    """Return the terminal step, observed state, and any reason supplied by stop.
 
     PIC requires fresh dynamics before observing each state. Servo keeps
     its single initial mj_forward outside this schedule.
@@ -365,9 +450,10 @@ def execute_intervals(
         if forward_before_observe:
             mujoco.mj_forward(model, data)
         state = observe(k)
-        if k == n_steps:
+        reason = None if stop is None else stop(k, state)
+        if reason is not None or k == n_steps:
             # The final state is logged, but has no following control interval.
-            return
+            return k, state, reason
         command(k, state).apply(data)
         for substep in range(n_substeps):
             if environment is None:
@@ -375,4 +461,5 @@ def execute_intervals(
             else:
                 with environment.physics_step(model, data, k * n_substeps + substep):
                     mujoco.mj_step(model, data)
-        after_step(k)
+        if after_step is not None:
+            after_step(k)

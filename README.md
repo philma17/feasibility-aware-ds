@@ -25,6 +25,11 @@ XYZ plus tool direction by default. Pass `--set task.orientation=hold` for
 the 6D task or `--set diagnostics=true` for extra diagnostics. A saved nominal
 start can also be replayed by either entry point.
 
+All models run at their learned velocity, `dx_n/dt = f_n(x_n)`. The task
+embedding maps that velocity to world coordinates. Historical YAMLs can be
+reused. The loader discards their retired `time_rate` and `ds_speed_factor`
+settings when resolving a new run.
+
 The original position-only Five Obstacle and Worm PIC setups use
 `--set task.orientation=none --set sim.start_criterion=max_sigma_margin`.
 
@@ -96,6 +101,9 @@ TCP obstacle membership tests (boundary included in the unsafe set). The
 minimum sum of squared joint differences wins, in seed order on ties. Only
 unlimited hinges wrap around. All registered FR3 and UR5e axes have stops.
 
+The single-joint variants `FR3_fixed_J2`, `FR3_fixed_J4`, and `FR3_fixed_J6`
+use default lock angles of 0.40, −1.75, and 1.80 rad, respectively.
+
 Nominal single runs and batches write `starts.json` with the normalized and
 world target, measured TCP, active and full angles, zero velocity, reference,
 seed, status, model hash, site, locks, placement, task and collision-check
@@ -123,6 +131,43 @@ exit code 1 after writing its tables.
 
 Run the start and replay regression tests with
 `python -B -m unittest discover -s tests -p test_starts.py`.
+
+### Home approach for Failure Analysis
+
+Use `failure_analysis: true` in new Failure Analysis YAMLs, as in the
+[Worm FR3 `axis5` pilot](configs/failure_analysis/worm_fr3_axis5.yaml). The
+protocol drives the selected plant from its MJCF `home` to the sampled TCP
+target by default. The measured TCP must be inside `X0` at DS time zero.
+`starts.json` and `runs.csv` report the measured TCP start error and signed
+`X0` boundary margin in metres. A positive margin places the TCP inside the
+box. An approach failure appears in the run table with its reason.
+
+```bash
+python -B main.py configs/failure_analysis/worm_fr3_axis5.yaml --runs 1 --output results/worm-approach
+```
+
+Set `pairing: {mode: initialization}` in the YAML to compare the approach and
+direct IK at each shared TCP target. Use `initialization: {mode: direct_ik}`
+for a standalone direct start. YAMLs without `failure_analysis` or
+`initialization` select the historical start path. With the saved resolved
+YAML, `--start-list` restores the recorded DS start, including joint velocity
+in version 2 rows. Running the approach YAML without `--start-list` drives
+from home again.
+
+The Worm pilot selects `sim.termination: goal_settled`. It stops when the
+measured TCP has stayed inside the 1 mm radius with 3D speed at or below
+`sim.goal_settle_speed_m_s: 0.0001` for `sim.goal_settle_hold_s: 1.0` seconds,
+and the measured trajectory covers the MSE/RMSE window through the first
+ideal entry. If the ideal reference never enters the goal, the run reaches
+`sim.T_max`. The manifest records first measured entry, DS duration, stop
+reason, final goal distance, and final measured state. For a settled stop,
+it also records the start of the final hold window and its maximum absolute
+joint velocity in rad/s.
+
+Use `goal_entry` to stop at the first measured sample inside the radius.
+This is the default for other Failure Analysis YAMLs. Use `time_limit` to
+record the full horizon, as required for matched perturbation trials. If
+`mse_window_complete` is false, the windowed RMS metrics are unavailable.
 
 ## TCP perturbation smoke tests
 

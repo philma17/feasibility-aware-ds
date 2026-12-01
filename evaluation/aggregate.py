@@ -75,7 +75,18 @@ FIELDS = (
     "pair_id",
     "member",
     "initialization_status",
+    "initialization_mode",
+    "approach_reason",
+    "approach_duration_s",
+    "position_error_m",
+    "x0_margin_m",
+    "termination_reason",
+    "duration_s",
+    "hold_window_max_abs_qdot_rad_s",
+    "mse_window_complete",
     "task_orientation",
+    "task_position_mode",
+    "fixed_joints_rad",
     "sigma_rotation_length_m",
     "config_sha256",
     "run_id",
@@ -228,10 +239,13 @@ def raw_diagnostics(directory, manifest, override, notes):
     try:
         with np.load(path, allow_pickle=False) as tr:
             t = tr["t"]
-            if t.ndim != 1 or len(t) < 2 or not np.isfinite(t).all() or np.any(np.diff(t) <= 0):
-                raise ValueError("expected at least two finite, increasing timestamps")
+            min_states = 1 if manifest.get("termination", {}).get("reason") == "goal_entry" else 2
+            if t.ndim != 1 or len(t) < min_states or not np.isfinite(t).all() or np.any(np.diff(t) <= 0):
+                raise ValueError(f"expected at least {min_states} finite, increasing timestamps")
             n = len(t) - 1
-            if "qacc" in tr:
+            if not n:
+                result["qacc_status"] = "no_intervals"
+            elif "qacc" in tr:
                 qacc = tr["qacc"]
                 if (
                     qacc.ndim != 2
@@ -324,9 +338,22 @@ def summarize_run(start_id, directory, evaluation, *, recompute=False, window_ra
             row["metrics_status"] = "invalid"
             notes.append(f"Cannot evaluate saved run: {exc}")
     row["start_id"] = manifest.get("start_id", start_id)
-    for key in ("pair_id", "member", "initialization_status", "task_orientation",
+    for key in ("pair_id", "member", "initialization_status", "initialization_mode", "task_orientation", "task_position_mode",
                 "sigma_rotation_length_m", "config_sha256"):
         row[key] = manifest.get(key)
+    locks = manifest.get("fixed_joints_rad", manifest.get("robot_model", {}).get("fixed_joints_rad"))
+    if locks is not None:
+        row["fixed_joints_rad"] = json.dumps(locks, sort_keys=True)
+    initialization = manifest.get("initialization") or {}
+    row["approach_reason"] = initialization.get("reason")
+    row["approach_duration_s"] = scalar(initialization, "duration_s", notes)
+    for key in ("position_error_m", "x0_margin_m"):
+        row[key] = scalar(manifest, key, notes)
+    termination = manifest.get("termination") or {}
+    row["termination_reason"] = termination.get("reason")
+    row["duration_s"] = scalar(termination, "duration_s", notes)
+    row["hold_window_max_abs_qdot_rad_s"] = scalar(termination, "hold_window_max_abs_qdot_rad_s", notes)
+    row["mse_window_complete"] = scalar(metrics, "mse_window_complete", notes, boolean=True)
     saved_config = manifest.get("config", {})
     for key in ("model", "robot", "controller"):
         row[key] = manifest.get(key, saved_config.get(key))
@@ -476,12 +503,15 @@ def write_summary(path, rows, barrier_reports=None, *, window_radius_mm=None):
             ("reach_delay_s", "Reach delay", "s", 1))
     radius = "`success_frac * L`" if window_radius_mm is None else f"{window_radius_mm:g} mm"
     statuses = Counter(row["status"] for row in rows)
+    window_policy = ("configured horizon when the ideal path never enters. Incomplete windows are unavailable."
+                     if any(row.get("mse_window_complete") is not None for row in rows)
+                     else "final sample when there is no entry.")
     lines = [
         "# Run summary", "",
         f"Rows: {len(rows)}. Technical status: "
         + ", ".join(f"{status}={count}" for status, count in sorted(statuses.items())) + ".",
         f"MSE, RMSE and perpendicular RMS use samples from time zero through the first ideal "
-        f"sample inside the goal radius ({radius}), or through the final sample when there is no entry.",
+        f"sample inside the goal radius ({radius}), or through the {window_policy}",
         "Tracking n counts complete runs with finite=true and all three tracking metrics available. "
         "Goal statistics use available values from complete runs with finite=true. "
         "Reached n counts runs with a recorded goal entry time. "
@@ -688,7 +718,7 @@ def aggregate(batch_dir, *, starts=None, evaluation=None, output=None, barrier_m
     for row in rows:
         plan = {**batch_settings, **planned_study.get(Path(row["run_dir"]), {})}
         if plan and row["status"] == "missing":
-            for name in ("start_id", "robot", "model", "controller", "pulse", "pair_id", "member"):
+            for name in ("start_id", "robot", "model", "controller", "pulse", "pair_id", "member", "initialization_mode"):
                 if plan.get(name) not in (None, "", "NA"):
                     row[name] = plan[name]
             row["notes"] = "Planned run has not been executed"

@@ -2,7 +2,6 @@
 model_source: pth
 pairing: null  # Optional batch design. See README.md.
 diagnostics: false
-time_rate: demo  # Restore demonstration timing with vs / ps.
 robot: FR3
 sim:
   dt: 0.001
@@ -99,7 +98,6 @@ pic:
 disturbance:
   enabled: false
   pulses: []
-ds_speed_factor: 1.0
 model: LASA/Worm
 model_catalog: configs/models.yaml
 controller: pic

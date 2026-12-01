@@ -3,7 +3,6 @@ model: 2D_Shapes/Five_Obstacle_DS
 model_catalog: configs/models.yaml
 controller: pic
 robot: FR3
-time_rate: 1.0
 sim:
   dt: 0.001
   T_max: 0.2

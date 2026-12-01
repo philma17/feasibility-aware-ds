@@ -3,7 +3,7 @@ import numpy as np
 
 from .robot import FR3
 from .sim import prepare_case
-from .starts import NO_IK, StartProblem, StartUnavailable
+from .starts import NO_IK, StartProblem, StartUnavailable, initialization_settings
 
 
 def pairing_settings(pairing):
@@ -11,10 +11,11 @@ def pairing_settings(pairing):
         "posture": {"min_sigma_gap", "min_sigma_drop_fraction", "max_sigma_min", "extra_ik_starts"},
         "lock": {"fixed_joints_rad"},
         "robot": set(),
+        "initialization": set(),
     }
     mode = pairing.get("mode") if isinstance(pairing, dict) else None
     if mode not in tuple(fields):
-        raise ValueError("pairing.mode must be posture, lock or robot")
+        raise ValueError("pairing.mode must be posture, lock, robot or initialization")
     unknown = pairing.keys() - fields[mode] - {"mode"}
     if unknown:
         raise ValueError(f"Unknown pairing fields for {mode}: {sorted(unknown)}")
@@ -51,6 +52,12 @@ def pairing_settings(pairing):
 def comparison_configs(cfg, comparison, lock=None):
     if cfg["sim"].get("start_criterion") != "closest_to_reference":
         raise ValueError("Paired starts require sim.start_criterion=closest_to_reference")
+    if comparison == "initialization":
+        approach = initialization_settings(cfg) or {"mode": "approach"}
+        return {"approach": {**cfg, "initialization": approach},
+                "direct_ik": {**cfg, "initialization": {"mode": "direct_ik"}}}
+    if comparison in ("posture", "lock") and initialization_settings(cfg) is not None:
+        raise ValueError(f"pairing.mode={comparison} requires initialization.mode=direct_ik")
     if comparison == "posture":
         return {"nominal": cfg, "lower_sigma": cfg}
     if cfg["robot"] != "FR3" or cfg["task"].get("fixed_joints_rad"):
@@ -72,6 +79,11 @@ def comparison_configs(cfg, comparison, lock=None):
 
 
 def plan_pair(configs, start_id, comparison, posture):
+    if comparison == "initialization" or (
+        comparison == "robot" and any(initialization_settings(cfg) is not None for cfg in configs.values())
+    ):
+        # Each member resolves its own initial state in the standard run path.
+        return {}
     problems = {
         member: StartProblem(prepare_case(cfg), start_id)
         for member, cfg in configs.items() if member != "lower_sigma"

@@ -21,8 +21,8 @@ from evaluation.run_artifacts import sha256, write_json
 from sim.disturbance import calibrate_pulse, number, perturbation_settings, plan_pulse, pulse_interval
 from sim.ds import ROOT, demo_files, input_path, model_catalog, restart_ideal
 from sim.robot import MENAGERIE_DIR, ROBOTS, gravity_artifact_path
-from sim.sim import build_case, replay_config
-from sim.starts import STATIC_UNHOLDABLE, StartProblem, StartUnavailable
+from sim.sim import build_case, replay_config, termination_mode
+from sim.starts import STATIC_UNHOLDABLE, StartProblem, StartUnavailable, initialization_settings
 from sim.controllers import pic, servo
 
 
@@ -42,6 +42,9 @@ def load_config(path, overrides=()):
         cfg = yaml.safe_load(handle)
     if not isinstance(cfg, dict):
         raise ValueError("Experiment configuration must be a mapping")
+    # Historical YAMLs can be reused with the model's native velocity.
+    cfg.pop("time_rate", None)
+    cfg.pop("ds_speed_factor", None)
     allowed = {
         "model",
         "model_catalog",
@@ -57,14 +60,18 @@ def load_config(path, overrides=()):
         "spatial",
         "multistart",
         "pairing",
+        "initialization",
+        "failure_analysis",
         "placement_search",
         "model_source",
-        "time_rate",
-        "ds_speed_factor",
     }
     unknown = set(cfg) - allowed
     if unknown:
         raise ValueError(f"Unknown configuration keys: {sorted(unknown)}")
+    optional_overrides = {
+        "failure_analysis", "initialization", "sim.termination",
+        "sim.goal_settle_speed_m_s", "sim.goal_settle_hold_s",
+    }
     for item in overrides:
         if "=" not in item:
             raise ValueError(f"Expected KEY=VALUE, received {item!r}")
@@ -78,7 +85,9 @@ def load_config(path, overrides=()):
             if perturbation_override and current.get(part) is None:
                 current[part] = {}
             current = current[part]
-        if not isinstance(current, dict) or (parts[-1] not in current and not perturbation_override):
+        if not isinstance(current, dict) or (
+            parts[-1] not in current and not perturbation_override and key not in optional_overrides
+        ):
             raise ValueError(f"Unknown configuration key: {key}")
         current[parts[-1]] = yaml.safe_load(text)
     _, validate = select_controller(cfg)
@@ -95,7 +104,11 @@ def load_config(path, overrides=()):
         raise ValueError("disturbance.enabled must be a boolean")
     if not isinstance(cfg.get("diagnostics", False), bool):
         raise ValueError("diagnostics must be a boolean")
+    if not isinstance(cfg.get("failure_analysis", False), bool):
+        raise ValueError("failure_analysis must be a boolean")
     perturbation_settings(cfg)
+    initialization_settings(cfg)
+    termination_mode(cfg)
     # Keep legacy clear_every and pic.torque_limit.source in the YAML for provenance.
     return cfg
 
@@ -157,6 +170,8 @@ def run_perturbation(case, controller, settings, saved, manifest, compute_tracki
     """Use the normal controller for the matched control, calibration trials and saved run."""
     if case.cfg["disturbance"]["enabled"]:
         raise ValueError("Enable either disturbance or perturbation for a run")
+    if case.sp.termination != "time_limit":
+        raise ValueError("Matched perturbation trials require sim.termination: time_limit")
     barrier_path = settings.get("barrier_checkpoint")
     if saved is not None:
         barrier_path = saved["barrier_checkpoint"]
@@ -222,7 +237,7 @@ def run_perturbation(case, controller, settings, saved, manifest, compute_tracki
     if any(not np.array_equal(tr[key][:k + 1], control[key][:k + 1]) for key in ("P", "Q", "QD")):
         raise ValueError("Disturbed trajectory and paired control differ before the pulse response")
     post, _ = restart_ideal(case.ds, manifest["embedding"], tr["P"][end], case.sp.dt,
-                            len(tr["t"]) - 1 - end, case.rate)
+                            len(tr["t"]) - 1 - end)
     box_m, B, barrier_m = region.measure(tr["Xn"])
     if saved is None and calibration is not None:
         final_clearance = box_m if calibration["region"] == "box" else np.minimum(box_m, barrier_m)
@@ -239,7 +254,7 @@ def run_perturbation(case, controller, settings, saved, manifest, compute_tracki
 
 
 def run_single(cfg, output, *, hashes=None, command_line=None, start_id=None,
-               study=None, compute_tracking=True, start_row=None):
+               study=None, compute_tracking=True, start_row=None, pair_member=None):
     """Build and simulate one experiment, then record raw and optional derived outputs."""
     output = Path(output)
     hashes = input_hashes(cfg) if hashes is None else hashes
@@ -259,6 +274,11 @@ def run_single(cfg, output, *, hashes=None, command_line=None, start_id=None,
     if start_row is not None:
         start_id = start_row["start_id"] if start_id is None else start_id
         cfg = replay_config(cfg, start_row)
+    approach = initialization_settings(cfg)
+    if approach is not None:
+        cfg = {**cfg, "initialization": approach}
+    if cfg.get("failure_analysis"):
+        cfg = {**cfg, "sim": {**cfg["sim"], "termination": termination_mode(cfg)}}
     start = cfg["task"].get("start")
     sampling_seed = ((cfg.get("multistart") or {}).get("seed", 0)
                      if isinstance(start, dict) and "index" in start else None)
@@ -275,6 +295,7 @@ def run_single(cfg, output, *, hashes=None, command_line=None, start_id=None,
         "ignored_config_keys": ignored,
         "evaluation_schema": 2,
         "task_orientation": cfg["task"].get("orientation", "none"),
+        "task_position_mode": cfg["task"].get("position_mode", "xyz"),
         "sigma_rotation_length_m": cfg["sim"].get("sigma_rotation_length_m", 1.0),
         "git": git_state(),
         "command_line": list(sys.argv if command_line is None else command_line),
@@ -300,19 +321,25 @@ def run_single(cfg, output, *, hashes=None, command_line=None, start_id=None,
         manifest["seeds"]["start_sampling"] = study.get("sampling_seed")
     if start_id is not None:
         manifest["start_id"] = start_id
+    if "initialization" in cfg:
+        manifest["initialization_mode"] = cfg["initialization"]["mode"]
+    if pair_member is not None:
+        manifest.update(pair_member)
     for filename in ("main.py", "experiment.py"):
         manifest["implementation_sha256"][filename] = sha256(ROOT / filename)
-    # Write provenance before IK so failed starts still leave an auditable record.
+    # Write provenance before start resolution so failed starts leave an auditable record.
     write_json(output / "manifest.json", manifest)
     config_path = output / "config_resolved.yaml"
     config_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
     manifest["artifact_sha256"] = {config_path.name: sha256(config_path)}
     started = time.perf_counter()
-    stage = "start_ik"
+    stage = "approach" if approach is not None else "start_ik"
     case = None
     row = None
 
     def save_start(row):
+        if pair_member is not None:
+            row.update(pair_member)
         manifest["start_id"] = row["start_id"]
         manifest["seeds"]["ik"] = row["ik_seed"]
         row.setdefault("start_seed", sampling_seed)
@@ -322,11 +349,24 @@ def run_single(cfg, output, *, hashes=None, command_line=None, start_id=None,
                 manifest[key] = row[key]
         manifest["initialization_status"] = row["status"]
         manifest["sigma_min_start"] = row.get("sigma_min_start")
+        if "initialization_mode" in manifest:
+            manifest["fixed_joints_rad"] = row["compatibility"]["fixed_joints_rad"]
+            for key in ("position_error_m", "x0_margin_m"):
+                manifest[key] = row.get(key)
+        if "initialization" in row:
+            manifest["initialization"] = row["initialization"]
+            manifest["qd_start_rad_s"] = row["qd_start_rad_s"]
         write_json(output / "starts.json", [row])
         manifest["artifact_sha256"]["starts.json"] = sha256(output / "starts.json")
 
     try:
-        if start_row is None and cfg["sim"].get("start_criterion") != "closest_to_reference":
+        if approach is not None and start_row is None:
+            case = build_case(cfg, start_id=start_id)
+            row = servo.approach(case)
+            save_start(row)
+            stage = "controller_initialization"
+            case.set_start(row["start_id"], row["q_start_rad"], qd=row["qd_start_rad_s"], start_row=row)
+        elif start_row is None and cfg["sim"].get("start_criterion") != "closest_to_reference":
             case = build_case(cfg)
         else:
             case = build_case(cfg, start_id=start_id, start_row=start_row)
@@ -360,7 +400,7 @@ def run_single(cfg, output, *, hashes=None, command_line=None, start_id=None,
             normalization={
                 "ps_mm": case.sc.ps_mm,
                 "vs_mm_s": case.sc.vs_mm_s,
-                "rate_per_s": case.rate,
+                "rate_per_s": 1.0,
             },
             embedding={
                 "origin": case.emb.origin.tolist(),
@@ -370,9 +410,10 @@ def run_single(cfg, output, *, hashes=None, command_line=None, start_id=None,
             },
         )
         write_json(output / "manifest.json", manifest)
+        horizon = "up to " if case.sp.termination != "time_limit" else ""
         print(
             f"Running {cfg['model']} / {cfg['robot']} / {cfg['controller']}: "
-            f"{case.sp.T_max:g} s at dt={case.sp.dt:g} s",
+            f"{horizon}{case.sp.T_max:g} s at dt={case.sp.dt:g} s",
             flush=True,
         )
         stage = "simulation"
@@ -397,6 +438,24 @@ def run_single(cfg, output, *, hashes=None, command_line=None, start_id=None,
         np.savez_compressed(output / "traj.npz", **trajectory)
         manifest["artifact_sha256"]["traj.npz"] = sha256(output / "traj.npz")
         manifest["initial_state"] = case.initial_state
+        if case.initial_state is not None and "position_error_m" in case.initial_state:
+            for key in ("position_error_m", "x0_margin_m"):
+                manifest[key] = case.initial_state[key]
+        manifest["termination"] = {
+            "mode": case.sp.termination,
+            "reason": result["termination_reason"],
+            "duration_s": float(trajectory["t"][-1]),
+            "first_goal_entry_s": result["t_reach_s"],
+            "final_distance_m": result["final_dist_m"],
+            "final_state": {"q_rad": trajectory["Q"][-1], "qd_rad_s": trajectory["QD"][-1],
+                            "tcp_m": trajectory["P"][-1]},
+        }
+        if result["termination_reason"] == "goal_settled":
+            window = slice(-case.sp.goal_settle_steps - 1, None)
+            manifest["termination"].update(
+                hold_window_start_s=float(trajectory["t"][window][0]),
+                hold_window_max_abs_qdot_rad_s=float(np.abs(trajectory["QD"][window]).max()),
+            )
         write_json(output / "controller.json", {k: v for k, v in result.items() if k != "traj"})
         manifest["artifact_sha256"]["controller.json"] = sha256(output / "controller.json")
         stage = "evaluation"
@@ -427,7 +486,7 @@ def run_single(cfg, output, *, hashes=None, command_line=None, start_id=None,
             failure_stage=stage,
             wall_time_s=time.perf_counter() - started,
         )
-        if stage == "start_ik":
+        if stage in ("start_ik", "approach"):
             manifest.setdefault("initialization_status", "error")
         write_json(output / "manifest.json", manifest)
         (output / "error.txt").write_text(traceback.format_exc())

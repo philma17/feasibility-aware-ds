@@ -25,7 +25,7 @@ def joint_signal_peak(signal, row_counts, stop):
 def peak_torque_ratio(torque, limits):
     magnitude = np.abs(torque)
     zero = np.asarray(limits) == 0
-    if np.any(magnitude[..., zero] > 0):
+    if not magnitude.size or np.any(magnitude[..., zero] > 0):
         return None
     ratios = np.zeros_like(magnitude, dtype=float)
     np.divide(magnitude, limits, out=ratios, where=~zero)
@@ -50,6 +50,8 @@ def resample_arclength(P: np.ndarray, n: int) -> np.ndarray:
 
 
 def point_to_polyline(X: np.ndarray, P: np.ndarray, chunk: int = 512) -> np.ndarray:
+    if len(P) == 1:
+        return np.linalg.norm(X - P[0], axis=1)
     if len(X) * len(P) > 1_000_000:
         return _point_to_polyline_tree(np.asarray(X), np.asarray(P))
     A, B = (P[:-1], P[1:])
@@ -236,7 +238,8 @@ class UnsafeSet:
 
 
 def tracking_metrics(
-    P, P_id, goal, L, times, success_frac, origin, axes, *, window_radius_m=None
+    P, P_id, goal, L, times, success_frac, origin, axes, *, window_radius_m=None,
+    ideal_full=None, dt=None,
 ) -> tuple[dict, np.ndarray, np.ndarray]:
     """Measure tracking in task coordinates, with RMS errors limited by ideal goal entry."""
     if times is None or len(times) != len(P):
@@ -249,17 +252,20 @@ def tracking_metrics(
     radius = success_frac * L
     reached = np.flatnonzero(dist_goal < radius)
     ideal_radius = radius if window_radius_m is None else window_radius_m
-    ideal_reached = np.flatnonzero(np.linalg.norm(P_id - goal, axis=1) < ideal_radius)
-    window_end = ideal_reached[0] if len(ideal_reached) else len(times) - 1
+    ideal_reference = P_id if ideal_full is None else ideal_full
+    ideal_reached = np.flatnonzero(np.linalg.norm(ideal_reference - goal, axis=1) < ideal_radius)
+    window_end = ideal_reached[0] if len(ideal_reached) else len(ideal_reference) - 1
+    complete = window_end < len(times)
+    end_time = float(times[window_end]) if complete else float(window_end * dt)
     window = slice(0, window_end + 1)
     t_reach = float(times[reached[0]]) if len(reached) else None
-    t_reach_ideal = float(times[window_end]) if len(ideal_reached) else None
+    t_reach_ideal = end_time if len(ideal_reached) else None
     reach_delay = t_reach - t_reach_ideal if None not in (t_reach, t_reach_ideal) else None
-    mse = float(np.mean(e[window] ** 2))
+    mse = float(np.mean(e[window] ** 2)) if complete else None
     metrics = {
         "final_goal_err_m": float(dist_goal[-1]),
         "mse_sync_plane_m2": mse,
-        "rmse_sync_plane_m": float(np.sqrt(mse)),
+        "rmse_sync_plane_m": float(np.sqrt(mse)) if complete else None,
         "max_err_sync_plane_m": float(e.max()),
         "t_max_err_sync_plane_s": float(times[np.argmax(e)]),
         "geom_dev_mean_plane_m": float(g.mean()),
@@ -270,13 +276,15 @@ def tracking_metrics(
         "dtw_mean_plane_m": dtw_mean(plane, ideal_plane),
         "t_reach_s": t_reach,
         "t_reach_ideal_s": t_reach_ideal,
-        "mse_window_end_s": float(times[window_end]),
+        "mse_window_end_s": end_time,
         "reach_delay_s": reach_delay,
     }
+    if ideal_full is not None:
+        metrics["mse_window_complete"] = bool(complete)
     if axes.shape[1] == 2:
         normal = np.cross(axes[:, 0], axes[:, 1])
         perp = (P - P_id) @ normal
-        metrics.update(perp_rms_m=float(np.sqrt(np.mean(perp[window] ** 2))),
+        metrics.update(perp_rms_m=float(np.sqrt(np.mean(perp[window] ** 2))) if complete else None,
                        perp_max_m=float(np.max(np.abs(perp))))
     return metrics, e, g
 
@@ -423,14 +431,18 @@ def summarize_trajectory(tr, cfg, manifest, tracking=None, *, window_radius_m=No
         sim = cfg["sim"]
         radius = sim["success_frac"] * scale
         metrics.update(success=bool(distance[-1] < radius), final_distance_m=float(distance[-1]))
-        if ideal is not None and ideal.shape == measured.shape and len(ideal) > 1 and np.isfinite(ideal).all():
+        shortened_mode = manifest.get("termination", {}).get("mode") in ("goal_entry", "goal_settled")
+        if (ideal is not None and ideal.shape == measured.shape and (len(ideal) > 1 or shortened_mode)
+                and np.isfinite(ideal).all()):
             if tracking is None or window_radius_m is not None:
+                reference = tr.get("P_ideal_full", ideal) if shortened_mode else None
                 tracking, _, _ = tracking_metrics(
                     measured, ideal, goal, scale, times, sim["success_frac"], origin, axes,
-                    window_radius_m=window_radius_m,
+                    window_radius_m=window_radius_m, ideal_full=reference, dt=sim.get("dt"),
                 )
             metrics.update(tracking)
-            if sim.get("start_criterion") != "closest_to_reference" and cfg.get("task", {}).get("orientation") != "axis5":
+            if (not shortened_mode and sim.get("start_criterion") != "closest_to_reference"
+                    and cfg.get("task", {}).get("orientation") != "axis5"):
                 # Preserve the original full-horizon, world-coordinate measures for legacy configs.
                 error = np.linalg.norm(measured - ideal, axis=1)
                 deviation = point_to_polyline(measured, ideal)

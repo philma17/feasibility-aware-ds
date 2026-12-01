@@ -84,7 +84,7 @@ _ACT = {
 
 
 class LearnedDS:
-    """Normalized vector field; rates and world embedding are applied separately."""
+    """Learned vector field in normalized task coordinates."""
 
     def __init__(self, shape, dataset, checkpoint):
         self.shape, self.dataset, self.source = shape, dataset, "pth"
@@ -93,8 +93,8 @@ class LearnedDS:
     def f_n(self, x_n: np.ndarray) -> np.ndarray:
         return self.f(np.asarray(x_n, float).reshape(1, -1))[0]
 
-    def rollout_ideal(self, x0_n, dt: float, n_steps: int, rate: float) -> np.ndarray:
-        return ideal_rollout(self, x0_n, dt, n_steps, rate)
+    def rollout_ideal(self, x0_n, dt: float, n_steps: int) -> np.ndarray:
+        return ideal_rollout(self, x0_n, dt, n_steps)
 
 
 @dataclass(frozen=True)
@@ -197,11 +197,6 @@ class PlanarEmbedding:
         return np.asarray(v2, float) @ self.E.T
 
 
-def demo_time_rate(sc: LasaScaling) -> float:
-    # Position and velocity were normalized separately; their ratio restores time.
-    return sc.vs_mm_s / sc.ps_mm
-
-
 class SpatialEmbedding:
     """p = origin + L * A (x_n - anchor_n), A orthonormal (3x3)."""
 
@@ -257,22 +252,22 @@ def check_dims(ds, emb, x0_n) -> int:
     return d_model
 
 
-def ideal_rollout(ds, x0_n, dt: float, n_steps: int, rate: float) -> np.ndarray:
+def ideal_rollout(ds, x0_n, dt: float, n_steps: int) -> np.ndarray:
     """Integrate the ideal DS with explicit Euler and return (n_steps + 1, dim)."""
     x0_n = np.asarray(x0_n, float)
     X = np.empty((n_steps + 1, len(x0_n)))
     X[0] = x0_n
     for k in range(n_steps):
-        X[k + 1] = X[k] + dt * rate * ds.f_n(X[k])
+        X[k + 1] = X[k] + dt * ds.f_n(X[k])
     return X
 
 
-def restart_ideal(ds, embedding, point, dt, n_steps, rate):
+def restart_ideal(ds, embedding, point, dt, n_steps):
     """Restart the ideal DS from the model coordinates of the measured TCP."""
     from evaluation.barrier import model_to_world, world_to_model
 
     x0 = world_to_model(np.asarray(point)[None], embedding)[0]
-    return model_to_world(ideal_rollout(ds, x0, dt, n_steps, rate), embedding), x0
+    return model_to_world(ideal_rollout(ds, x0, dt, n_steps), embedding), x0
 
 
 SPATIAL_DEFAULT = {
@@ -306,7 +301,6 @@ def load_scenario(cfg: dict) -> dict:
         raise ValueError(f"{dataset}/{shape}: model dim {dim} != demonstration dim {len(sc.x0_n)}")
     if dim not in (2, 3):
         raise ValueError(f"{dim}D models are not supported")
-    rate = demo_time_rate(sc) if cfg.get("time_rate", "demo") == "demo" else float(cfg["time_rate"])
     s2_path = str(input_path(package["metadata"]))
     s2 = json.loads(Path(s2_path).read_text())
     warnings = []
@@ -359,7 +353,6 @@ def load_scenario(cfg: dict) -> dict:
         "package": package,
         "ds": ds,
         "sc": sc,
-        "rate": rate,
         "dim": dim,
         "x0": x0,
         "start_label": label,

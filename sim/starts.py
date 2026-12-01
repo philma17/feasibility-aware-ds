@@ -5,12 +5,53 @@ from hashlib import sha256
 
 import mujoco
 import numpy as np
+from evaluation.barrier import box_clearance
 
 from .robot import FR3, IKResult, gravity_torque, mjcf_sha256, multistart_ik, scaled_sigma_min, servo_task_rows
 
 NO_IK = "keine gültige IK-Lösung gefunden"
 NO_PAIR = "kein ausreichend verschiedenes gültiges Paar gefunden"
 STATIC_UNHOLDABLE = "statisch nicht haltbar"
+APPROACH_FAILED = "approach_failed"
+OUTSIDE_X0 = "start_outside_x0"
+
+APPROACH_DEFAULTS = {
+    "position_tol_m": 0.001,
+    "orientation_tol_rad": 0.01,
+    "tcp_speed_tol_m_s": 0.005,
+    "joint_speed_tol_rad_s": 0.02,
+    "settle_s": 0.05,
+    "timeout_s": 5.0,
+    "position_gain_per_s": 3.0,
+    "max_tcp_speed_m_s": 0.10,
+}
+
+
+def initialization_settings(cfg):
+    """Resolve the start mode for the selected experiment protocol."""
+    default_mode = "approach" if cfg.get("failure_analysis", False) else "direct_ik"
+    block = cfg.get("initialization", {"mode": default_mode})
+    if not isinstance(block, dict) or block.get("mode") not in ("approach", "direct_ik"):
+        raise ValueError("initialization.mode must be approach or direct_ik")
+    if block["mode"] == "direct_ik":
+        if block.keys() != {"mode"}:
+            raise ValueError("direct_ik accepts only initialization.mode")
+        return None
+    if block.keys() - APPROACH_DEFAULTS.keys() - {"mode"}:
+        raise ValueError("Unknown initialization settings")
+    settings = {**APPROACH_DEFAULTS, **block}
+    for key in APPROACH_DEFAULTS:
+        value = settings[key]
+        if type(value) not in (int, float) or not np.isfinite(value) or value <= 0:
+            raise ValueError(f"initialization.{key} must be finite and positive")
+    return settings
+
+
+def x0_margin_m(scenario, x):
+    box = scenario["init_box"]
+    if box is None:
+        return None
+    return float(scenario["emb"].L * box_clearance(x, box))
 
 
 class StartUnavailable(ValueError):
@@ -23,8 +64,11 @@ class StartProblem:
     def __init__(self, case, start_id):
         cfg, robot, scenario = case.cfg, case.robot, case.scenario
         target, p0, sp = case.tgt, case.p0_world, case.sp
-        if not np.isfinite(p0).all() or type(sp.n_starts) is not int or sp.n_starts < 1:
-            raise ValueError("Nominal IK needs a finite target and a positive integer number of seeds")
+        self.approach = case.approach
+        if not np.isfinite(p0).all():
+            raise ValueError("A finite TCP target is required")
+        if self.approach is None and (type(sp.n_starts) is not int or sp.n_starts < 1):
+            raise ValueError("Nominal IK needs a positive integer number of seeds")
         self.robot = robot
         self.scenario = scenario
         self.target = target
@@ -35,9 +79,13 @@ class StartProblem:
         self.position_mode = case.position_mode
         self.orientation = cfg["task"].get("orientation", "none")
         self.rotational_damping_task = self.orientation == "damped" and cfg["controller"] == "pic"
-        digest = sha256(start_id.encode()).digest()
-        self.seed = int(np.random.SeedSequence([sp.seed, int.from_bytes(digest[:8], "big")])
-                        .generate_state(1)[0])
+        self.seed = None
+        if self.approach is None:
+            digest = sha256(start_id.encode()).digest()
+            self.seed = int(np.random.SeedSequence([sp.seed, int.from_bytes(digest[:8], "big")])
+                            .generate_state(1)[0])
+        elif not self.in_initial_set(scenario["x0"]):
+            raise ValueError("The approach target must be inside plotting.init_range (X0)")
         spec, emb = robot.spec, case.emb
         tcp = robot.model.site(spec.site)
         self.check_contacts = robot.contact_check_available
@@ -71,11 +119,18 @@ class StartProblem:
             mujoco.mj_forward(self.robot.model, self.robot.data)
             if self.robot.has_contact(self.robot.data):
                 return False
-        level = self.scenario["obstacle_level"]
-        if level is None:
+        if self.scenario["obstacle_level"] is None:
             return True
         x, _ = self.scenario["emb"].to_plane(p)
-        return bool(level(np.atleast_2d(x))[0] > 0)
+        return self.tcp_outside_obstacle(x)
+
+    def in_initial_set(self, x):
+        box = self.scenario["init_box"]
+        return box is not None and bool(np.all((box[:, 0] <= x) & (x <= box[:, 1])))
+
+    def tcp_outside_obstacle(self, x):
+        level = self.scenario["obstacle_level"]
+        return level is None or bool(level(np.atleast_2d(x))[0] > 0)
 
     def measure(self, q):
         p, R = self.robot.fk(q)
@@ -87,7 +142,7 @@ class StartProblem:
         sigma = scaled_sigma_min(rows, self.sp.sigma_rotation_length_m)
         return p, float(np.linalg.norm(delta)), ori, sigma
 
-    def record(self, q=None, *, status="valid"):
+    def record(self, q=None, *, qd=None, status="valid", initialization=None):
         row = {
             "version": 1, "start_id": self.start_id, "status": status,
             "x0_n": self.scenario["x0"].tolist(), "tcp_start_m": self.p0.tolist(),
@@ -96,13 +151,18 @@ class StartProblem:
             "ik_seed": self.seed, "base_ik_seed": self.sp.seed, "ik_n_starts": self.sp.n_starts,
             "start_criterion": "closest_to_reference", "compatibility": self.compatibility,
         }
+        if self.approach is not None:
+            row.update(version=2, base_ik_seed=None, ik_n_starts=0, start_criterion="approach",
+                       initialization=initialization)
         if q is not None:
             p, pe, oe, sigma = self.measure(q)
+            x, _ = self.scenario["emb"].to_plane(p)
             full_order = FR3.joints if self.robot.spec.family == "FR3" else self.robot.spec.joints
-            row.update(q_start_rad=q.tolist(), qd_start_rad_s=np.zeros_like(q).tolist(),
+            row.update(q_start_rad=q.tolist(), qd_start_rad_s=(np.zeros_like(q) if qd is None else qd).tolist(),
                        full_joint_names=list(full_order), q_start_full_rad=self.robot.full_angles(q),
                        effective_fixed_joints_rad=self.robot.effective_locks(q), tcp_actual_m=p.tolist(),
-                       position_error_m=pe, orientation_error_rad=oe, sigma_min_start=sigma)
+                       position_error_m=pe, orientation_error_rad=oe, sigma_min_start=sigma,
+                       x0_margin_m=x0_margin_m(self.scenario, x))
         return row
 
     @staticmethod
@@ -120,31 +180,55 @@ class StartProblem:
             })
             raise StartUnavailable(row)
 
-    def from_angles(self, q):
+    def from_angles(self, q, *, approach=None):
         q = np.asarray(q, float)
         if not self.valid_candidate(q):
             raise ValueError("Invalid start angles or start in collision")
-        _, pe, oe, sigma = self.measure(q)
-        if pe >= self.sp.start_position_tol_m or oe >= self.sp.start_orientation_tol_rad:
+        p, pe, oe, sigma = self.measure(q)
+        if approach is not None:
+            x, _ = self.scenario["emb"].to_plane(p)
+            if not self.in_initial_set(x):
+                raise ValueError("The saved handoff is outside X0")
+            outside_tolerance = pe > approach["position_tol_m"] or oe > approach["orientation_tol_rad"]
+        else:
+            outside_tolerance = pe >= self.sp.start_position_tol_m or oe >= self.sp.start_orientation_tol_rad
+        if outside_tolerance:
             raise ValueError(f"Start violates task tolerance ({pe:g} m, {oe:g} rad)")
         return IKResult(q, pe, oe, True, 1, 0, sigma, float(self.robot.limit_margin_pct(q).min()))
 
     def replay(self, row):
-        if row["version"] != 1 or row["compatibility"] != self.compatibility:
+        expected_version = 1 if self.approach is None else 2
+        if row["version"] != expected_version or row["compatibility"] != self.compatibility:
             raise ValueError("Start row is incompatible with the current robot, placement or task")
         if row["start_id"] != self.start_id or not np.array_equal(row["q_ref_rad"], self.q_ref):
             raise ValueError("Start identity or reference posture differs")
         if not np.array_equal(row["tcp_start_m"], self.p0):
             raise ValueError("Stored TCP target differs from placed start")
         self.seed = row["ik_seed"]
-        if row["status"] in (NO_IK, NO_PAIR):
+        unavailable = (NO_IK, NO_PAIR) if self.approach is None else (APPROACH_FAILED,)
+        if row["status"] in unavailable or row["status"] == OUTSIDE_X0:
             raise StartUnavailable(row)
         if row["status"] not in ("valid", STATIC_UNHOLDABLE):
             raise ValueError(f"Unknown saved start status: {row['status']!r}")
-        if not np.array_equal(row["qd_start_rad_s"], np.zeros(self.robot.n)):
-            raise ValueError("Only zero initial joint velocity is supported")
-        result = self.from_angles(row["q_start_rad"])
-        measured = self.record(result.q)
+        qd = np.asarray(row["qd_start_rad_s"], float)
+        if self.approach is None:
+            if not np.array_equal(qd, np.zeros(self.robot.n)):
+                raise ValueError("Only zero initial joint velocity is supported for direct starts")
+        elif (qd.shape != (self.robot.n,) or not np.isfinite(qd).all()
+                or np.any(np.abs(qd) > np.minimum(self.robot.qd_max, self.approach["joint_speed_tol_rad_s"]))):
+            raise ValueError("Saved handoff violates the joint speed tolerance")
+        result = self.from_angles(row["q_start_rad"], approach=self.approach)
+        if self.approach is not None:
+            if np.linalg.norm(self.robot.jac()[:3] @ qd) > self.approach["tcp_speed_tol_m_s"]:
+                raise ValueError("Saved handoff violates the TCP speed tolerance")
+            report = row["initialization"]
+            if report["reason"] != "settled" or np.nextafter(report["settled_s"], np.inf) < self.approach["settle_s"]:
+                raise ValueError("Saved handoff did not settle")
+            for start_key, measured_key in (("q_start_rad", "q_rad"), ("qd_start_rad_s", "qd_rad_s"),
+                                            ("tcp_actual_m", "tcp_m")):
+                if not np.array_equal(row[start_key], report["last_state"][measured_key]):
+                    raise ValueError(f"Saved handoff differs from the final approach state: {start_key}")
+        measured = self.record(result.q, qd=qd)
         for field in ("full_joint_names", "effective_fixed_joints_rad"):
             if row[field] != measured[field]:
                 raise ValueError(f"Start row differs from current model: {field}")

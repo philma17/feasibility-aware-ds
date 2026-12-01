@@ -13,18 +13,19 @@ import yaml
 from scipy.spatial.transform import Rotation
 
 from evaluation.aggregate import summarize_run
+from evaluation.metrics import evaluate_saved_run, tracking_metrics
 from experiment import load_config, run_single
 from main import main
 from sim.batch import start_config
-from sim.controllers import pic, servo
+from sim.controllers import Command, pic, servo
 from sim.pairs import comparison_configs, plan_pair
-from sim.sim import build_case, prepare_case
+from sim.sim import SimParams, build_case, execute_intervals, goal_stop, prepare_case
 from sim.robot import (
     IKParams, ROBOTS, Robot, UR5E, apply_plant, gravity_artifact_path, load_gravity_artifact,
     Target, orientation_params, perp_basis, position_servo_map, scaled_sigma_min, solve_qdot,
     synthetic_frictionloss, task_rows,
 )
-from sim.starts import NO_IK, NO_PAIR, STATIC_UNHOLDABLE, StartProblem, StartUnavailable
+from sim.starts import APPROACH_FAILED, NO_IK, NO_PAIR, OUTSIDE_X0, STATIC_UNHOLDABLE, StartProblem, StartUnavailable
 from tools.generate_gravity_artifacts import GRAVITY_MODELS
 
 
@@ -96,12 +97,260 @@ class StartTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             batch, replay = Path(tmp) / "batch", Path(tmp) / "replay"
             self.assertEqual(main([*args, "--runs", "1", "--output", str(batch)]), 0)
-            with patch("sim.starts.multistart_ik", side_effect=AssertionError("replay ran IK")):
-                self.assertEqual(main([*args, "--start-list", str(batch / "starts.json"),
+            replay_yaml = Path(tmp) / "replay.yaml"
+            cfg = load_config(batch / "batch_config.yaml")
+            cfg["initialization"] = {"mode": "approach"}
+            replay_yaml.write_text(yaml.safe_dump(cfg))
+            with (patch("sim.starts.multistart_ik", side_effect=AssertionError("replay ran IK")),
+                  patch.object(servo, "approach", side_effect=AssertionError("replay drove from home"))):
+                self.assertEqual(main([str(replay_yaml), "--start-list", str(batch / "starts.json"),
                                        "--start-id", "start_000", "--output", str(replay)]), 0)
             with np.load(batch / "start_000/traj.npz") as a, np.load(replay / "traj.npz") as b:
                 for field in ("Q", "QD", "P", "sigma_min_task"):
                     np.testing.assert_array_equal(a[field], b[field])
+
+    def test_batch_from_legacy_yaml_uses_native_ds_velocity(self):
+        cfg = load_config("configs/worm_pic.yaml")
+        cfg["sim"].update(T_max=0.004, n_starts=1)
+        cfg.update(time_rate="demo", ds_speed_factor=0.5)
+        with TemporaryDirectory() as tmp:
+            config, batch = (Path(tmp) / name for name in ("legacy.yaml", "batch"))
+            config.write_text(yaml.safe_dump(cfg))
+            self.assertEqual(main([str(config), "--runs", "1", "--output", str(batch)]), 0)
+            resolved = yaml.safe_load((batch / "batch_config.yaml").read_text())
+            self.assertNotIn("time_rate", resolved)
+            self.assertNotIn("ds_speed_factor", resolved)
+            run = batch / "start_000"
+            row = json.loads((run / "starts.json").read_text())[0]
+            case = build_case(load_config(run / "config_resolved.yaml"), start_row=row)
+            with np.load(run / "traj.npz") as tr:
+                x0 = tr["X_ideal"][0]
+                np.testing.assert_array_equal(tr["X_ideal"][1], x0 + case.sp.dt * case.ds.f_n(x0))
+                x, dp = case.emb.to_plane(tr["P"][0])
+                f = case.emb.L * case.emb.vel_to_world(case.ds.f_n(x)) - case.sp.k_perp * dp * case.emb.normal
+                self.assertEqual(tr["f_norm"][0], np.linalg.norm(f))
+
+    def test_approach_handoff_and_replay_when_pose_ik_fails(self):
+        cfg = load_config("configs/failure_analysis/worm_fr3_axis5.yaml")
+        self.assertEqual(cfg["sim"]["T_max"], 20.0)
+        self.assertTrue(cfg["failure_analysis"])
+        self.assertNotIn("initialization", cfg)
+        cfg["sim"]["T_max"] = 0.004
+        cfg["pairing"] = {"mode": "initialization"}
+
+        def no_pose_ik(problem):
+            self.assertIsNone(problem.approach)
+            raise StartUnavailable(problem.record(status=NO_IK))
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config, batch, replay = root / "pilot.yaml", root / "batch", root / "replay"
+            config.write_text(yaml.safe_dump(cfg))
+            with patch.object(StartProblem, "solve", autospec=True, side_effect=no_pose_ik) as solve:
+                self.assertEqual(main([str(config), "--runs", "1", "--output", str(batch)]), 1)
+                self.assertEqual(solve.call_count, 1)
+            approached, direct = json.loads((batch / "starts.json").read_text())
+            self.assertEqual((approached["status"], direct["status"]), ("valid", NO_IK))
+            self.assertEqual(approached["tcp_start_m"], direct["tcp_start_m"])
+            self.assertEqual(approached["version"], 2)
+            report = approached["initialization"]
+            self.assertEqual(report["reason"], "settled")
+            self.assertGreaterEqual(report["settled_s"], report["settings"]["settle_s"])
+            last = report["last_state"]
+            self.assertTrue(np.any(np.asarray(last["qd_rad_s"]) != 0.0))
+            run = batch / "start_000/approach"
+            cfg_path = run / "config_resolved.yaml"
+            with (patch.object(StartProblem, "solve", side_effect=AssertionError("replay ran IK")),
+                  patch.object(servo, "approach", side_effect=AssertionError("replay drove from home"))):
+                self.assertEqual(main([str(cfg_path), "--start-list", str(batch / "starts.json"),
+                                       "--start-id", "start_000", "--member", "approach",
+                                       "--output", str(replay)]), 0)
+            case = build_case(load_config(cfg_path), start_row=approached)
+            with np.load(run / "traj.npz") as tr, np.load(replay / "traj.npz") as played:
+                self.assertTrue(case.starts.in_initial_set(tr["Xn"][0]))
+                np.testing.assert_array_equal(tr["t"], np.arange(5) * case.sp.dt)
+                for key, field in (("Q", "q_rad"), ("QD", "qd_rad_s"), ("P", "tcp_m")):
+                    np.testing.assert_array_equal(tr[key][0], last[field])
+                for key in tr.files:
+                    np.testing.assert_array_equal(tr[key], played[key])
+                x0 = case.x0_n
+                np.testing.assert_array_equal(tr["X_ideal"][1], x0 + case.sp.dt * case.ds.f_n(x0))
+                x, dp = case.emb.to_plane(tr["P"][0])
+                f = case.emb.L * case.emb.vel_to_world(case.ds.f_n(x)) - case.sp.k_perp * dp * case.emb.normal
+                self.assertEqual(tr["f_norm"][0], np.linalg.norm(f))
+
+    def test_approach_timeout_is_aggregated_and_direct_ik_can_run(self):
+        cfg = load_config("configs/failure_analysis/worm_fr3_axis5.yaml")
+        cfg["initialization"] = {"mode": "approach", "timeout_s": 0.002}
+        cfg["sim"].update(T_max=0.004, n_starts=1)
+        cfg["pairing"] = {"mode": "initialization"}
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config, batch = root / "pilot.yaml", root / "batch"
+            config.write_text(yaml.safe_dump(cfg))
+            self.assertEqual(main([str(config), "--runs", "1", "--output", str(batch)]), 1)
+            with (batch / "runs.csv").open() as handle:
+                failed, direct = list(csv.DictReader(handle))
+            self.assertEqual((failed["initialization_status"], failed["approach_reason"]), (APPROACH_FAILED, "timeout"))
+            self.assertEqual(failed["goal_failure"], "NA")
+            self.assertEqual(direct["status"], "complete")
+            run = batch / "start_000/approach"
+            self.assertFalse((run / "traj.npz").exists())
+            row = json.loads((run / "starts.json").read_text())[0]
+            self.assertIsNone(row["q_start_rad"])
+            self.assertEqual(row["initialization"]["duration_s"], 0.002)
+            self.assertIsNotNone(row["initialization"]["last_state"]["q_rad"])
+
+    def test_edge_handoff_is_inside_x0_and_outside_state_is_rejected(self):
+        cfg = load_config("configs/failure_analysis/worm_fr3_axis5.yaml")
+        box = build_case(cfg).scenario["init_box"]
+        cfg["task"]["start"] = {"x0": [float(box[0, 1] - 0.001), float(box[1].mean())]}
+        case = build_case(cfg)
+        row = servo.approach(case)
+        self.assertGreaterEqual(row["x0_margin_m"], 0.0)
+        self.assertLess(row["x0_margin_m"], 0.0001)
+        case.set_start(row["start_id"], row["q_start_rad"], qd=row["qd_start_rad_s"], start_row=row)
+
+        cfg["initialization"] = {"mode": "direct_ik"}
+        direct = prepare_case(cfg)
+        with self.assertRaises(StartUnavailable) as failed:
+            direct.set_start("outside", direct.robot.q_home)
+        self.assertEqual(failed.exception.row["status"], OUTSIDE_X0)
+        self.assertLess(failed.exception.row["x0_margin_m"], 0.0)
+
+    def test_goal_entry_pair_keeps_complete_mse_window_and_terminal_measurement(self):
+        cfg = load_config("configs/failure_analysis/worm_fr3_axis5.yaml")
+        cfg["sim"].update(T_max=2.7, termination="goal_entry")
+        cfg["pairing"] = {"mode": "initialization"}
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config, batch = root / "pilot.yaml", root / "batch"
+            config.write_text(yaml.safe_dump(cfg))
+            self.assertEqual(main([str(config), "--runs", "1", "--output", str(batch)]), 0)
+            with (batch / "runs.csv").open() as handle:
+                rows = list(csv.DictReader(handle))
+            for row in rows:
+                with self.subTest(member=row["member"]):
+                    run = batch / "start_000" / row["member"]
+                    manifest = json.loads((run / "manifest.json").read_text())
+                    stop = manifest["termination"]
+                    self.assertEqual(stop["reason"], "goal_entry")
+                    self.assertEqual(row["termination_reason"], "goal_entry")
+                    self.assertLess(float(row["duration_s"]), cfg["sim"]["T_max"])
+                    self.assertGreater(float(row["x0_margin_m"]), 0.0)
+                    self.assertGreaterEqual(float(row["position_error_m"]), 0.0)
+                    saved = json.loads((run / "metrics.json").read_text())
+                    self.assertEqual(evaluate_saved_run(run), saved)
+                    self.assertTrue(saved["mse_window_complete"])
+                    with np.load(run / "traj.npz") as tr:
+                        first = np.flatnonzero(tr["dist_goal"] < 0.001)[0]
+                        self.assertEqual(first, len(tr["t"]) - 1)
+                        self.assertEqual(tr["t"][-1], stop["duration_s"])
+                        self.assertGreater(len(tr["P_ideal_full"]), len(tr["t"]))
+                        for field, key in (("Q", "q_rad"), ("QD", "qd_rad_s"), ("P", "tcp_m")):
+                            np.testing.assert_array_equal(tr[field][-1], stop["final_state"][key])
+                        ideal_entry = round(saved["t_reach_ideal_s"] / cfg["sim"]["dt"])
+                        np.testing.assert_allclose(saved["mse_sync_plane_m2"],
+                                                   np.mean(tr["err_sync_plane"][:ideal_entry + 1] ** 2))
+
+    def test_goal_entry_before_ideal_window_is_reported_as_incomplete(self):
+        ideal = np.array([[0.3, 0, 0], [0.2, 0, 0], [0.05, 0, 0]])
+        measured = np.array([[0.3, 0, 0], [0.08, 0, 0]])
+        metrics, _, _ = tracking_metrics(
+            measured, ideal[:2], np.zeros(3), 1.0, np.array([0.0, 0.1]),
+            0.1, np.zeros(3), np.eye(3)[:, :2], ideal_full=ideal, dt=0.1,
+        )
+        self.assertFalse(metrics["mse_window_complete"])
+        self.assertEqual(metrics["mse_window_end_s"], 0.2)
+        self.assertEqual(metrics["t_reach_ideal_s"], 0.2)
+        for key in ("mse_sync_plane_m2", "rmse_sync_plane_m", "perp_rms_m"):
+            self.assertIsNone(metrics[key])
+
+    def test_goal_entry_at_state_zero_skips_physics_for_both_controllers(self):
+        cfg = load_config("configs/failure_analysis/worm_fr3_axis5.yaml")
+        cfg["initialization"] = {"mode": "direct_ik"}
+        cfg["sim"].update(T_max=0.004, success_frac=2.0, n_starts=1, termination="goal_entry")
+        with TemporaryDirectory() as tmp:
+            for controller in ("pic", "servo"):
+                with self.subTest(controller=controller):
+                    run = Path(tmp) / controller
+                    with patch.object(mujoco, "mj_step", side_effect=AssertionError("goal already entered")):
+                        self.assertEqual(run_single({**cfg, "controller": controller}, run, hashes={}), 0)
+                    summary = summarize_run("start_000", run, {})
+                    self.assertEqual(summary["termination_reason"], "goal_entry")
+                    self.assertEqual(summary["duration_s"], 0.0)
+                    self.assertEqual(summary["qacc_status"], "no_intervals")
+                    self.assertTrue(summary["mse_window_complete"])
+                    self.assertEqual(evaluate_saved_run(run)["n_intervals"], 0)
+
+    def test_goal_settled_saves_the_last_measured_sample_for_both_controllers(self):
+        cfg = load_config("configs/failure_analysis/worm_fr3_axis5.yaml")
+        cfg["initialization"] = {"mode": "direct_ik"}
+        cfg["sim"].update(T_max=0.01, success_frac=2.0, n_starts=1)
+        with TemporaryDirectory() as tmp:
+            for controller in ("pic", "servo"):
+                with self.subTest(controller=controller):
+                    settled, full = (Path(tmp) / f"{controller}_{mode}" for mode in ("settled", "full"))
+                    baseline = {**cfg, "controller": controller,
+                                "sim": {**cfg["sim"], "termination": "time_limit"}}
+                    self.assertEqual(run_single(baseline, full, hashes={}), 0)
+                    settings = {**cfg["sim"], "termination": "goal_settled", "goal_settle_hold_s": 0.004,
+                                "goal_settle_speed_m_s": 10.0}
+                    self.assertEqual(run_single({**baseline, "sim": settings}, settled, hashes={}), 0)
+                    manifest = json.loads((settled / "manifest.json").read_text())
+                    stop = manifest["termination"]
+                    self.assertEqual(stop["reason"], "goal_settled")
+                    self.assertEqual(stop["first_goal_entry_s"], 0.0)
+                    self.assertEqual(stop["duration_s"], 0.004)
+                    saved_metrics = json.loads((settled / "metrics.json").read_text())
+                    self.assertEqual(evaluate_saved_run(settled), saved_metrics)
+                    self.assertTrue(saved_metrics["mse_window_complete"])
+                    self.assertEqual(saved_metrics["n_intervals"], 4)
+                    with np.load(settled / "traj.npz") as tr, np.load(full / "traj.npz") as reference:
+                        self.assertEqual(tr["t"][-1], stop["duration_s"])
+                        self.assertEqual(stop["hold_window_max_abs_qdot_rad_s"], np.abs(tr["QD"]).max())
+                        for field, key in (("Q", "q_rad"), ("QD", "qd_rad_s"), ("P", "tcp_m")):
+                            np.testing.assert_array_equal(tr[field][-1], stop["final_state"][key])
+                            np.testing.assert_array_equal(tr[field], reference[field][:5])
+
+    def test_goal_settled_requires_a_continuous_hold_and_the_ideal_entry(self):
+        sp = SimParams(dt=0.25, T_max=1.5, termination="goal_settled", goal_settle_hold_s=0.5)
+        goal = np.zeros(3)
+        inside, outside = [0.0005, 0, 0], [0.002, 0, 0]
+        # All three world components contribute to the speed, including out of plane.
+        slow, fast = [0, 0, 0.0001], [0.00006, 0.00006, 0.00006]
+        cases = (
+            ("radius exit", [inside] * 2 + [outside] + [inside] * 4, [slow] * 7, 0, 5, "goal_settled"),
+            ("speed spike", [inside] * 7, [slow] * 2 + [fast] + [slow] * 4, 0, 5, "goal_settled"),
+            ("stationary outside", [outside] * 7, [goal] * 7, 0, 6, None),
+            ("late ideal entry", [inside] * 7, [slow] * 7, 4, 4, "goal_settled"),
+            ("missing ideal entry", [inside] * 7, [slow] * 7, 7, 6, None),
+        )
+        model = mujoco.MjModel.from_xml_string("<mujoco/>")
+        for name, points, speeds, ideal_entry, expected, reason in cases:
+            with self.subTest(case=name):
+                position, velocity = np.empty((7, 3)), np.empty((7, 3))
+                ideal = np.asarray([outside] * ideal_entry + [inside] * (7 - ideal_entry))
+                observed = []
+                commanded = []
+
+                def observe(k):
+                    position[k], velocity[k] = points[k], speeds[k]
+                    observed.append(k)
+                    return position[k]
+
+                def command(k, _):
+                    commanded.append(k)
+                    return Command("joint_torque", np.empty(0), np.empty(0, dtype=int))
+
+                stop = goal_stop(sp, position, goal, 0.001, ideal=ideal, velocity=velocity)
+                k, sample, actual_reason = execute_intervals(
+                    model, mujoco.MjData(model), 6, observe=observe, command=command, stop=stop
+                )
+                self.assertEqual((k, actual_reason), (expected, reason))
+                self.assertEqual(observed, list(range(expected + 1)))
+                self.assertEqual(commanded, list(range(expected)))
+                np.testing.assert_array_equal(sample, points[expected])
 
     def test_axis5_tilted_plane(self):
         cfg = load_config("configs/worm_pic.yaml", ["sim.n_starts=1"])
@@ -360,6 +609,8 @@ class PerturbationSmokeTests(unittest.TestCase):
             with np.load(nominal / "traj.npz") as control, np.load(pushed / "traj.npz") as disturbed:
                 np.testing.assert_array_equal(control["P"], disturbed["P_control"])
                 np.testing.assert_array_equal(disturbed["P"][120, :2], disturbed["P_ideal_post_pulse"][0, :2])
+                self.assertEqual(control["t"][-1], 0.2)
+                self.assertEqual(disturbed["t"][-1], 0.2)
             with patch("experiment.calibrate_pulse", side_effect=AssertionError("replay calibrated again")):
                 self.assertEqual(main([config, "--set", "perturbation.duration_s=0.001", "--runs", "1",
                                        "--start-list", str(pushed / "starts.json"), "--output", str(batch)]), 0)
@@ -527,6 +778,7 @@ class HeadroomSmokeTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, message):
                     prepare_case(cfg)
         cfg = load_config("configs/worm_pic.yaml", ["robot=FR3_fixed_J6"])
+        cfg["task"]["fixed_joints_rad"] = {"fr3_joint6": 1.57079}
         cfg["plant"]["torque_limit_mode"] = "headroom"
         with self.assertRaisesRegex(ValueError, "MJCF or lock angles"):
             prepare_case(cfg)

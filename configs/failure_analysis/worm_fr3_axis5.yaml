@@ -1,0 +1,47 @@
+model: LASA/Worm
+model_catalog: configs/models.yaml
+controller: pic
+robot: FR3
+diagnostics: true
+failure_analysis: true
+pairing: null  # Use {mode: initialization} for a fresh approach/direct IK comparison.
+multistart: {seed: 0}
+sim:
+  dt: 0.001
+  T_max: 20.0
+  termination: goal_settled
+  goal_settle_speed_m_s: 0.0001
+  goal_settle_hold_s: 1.0
+  success_frac: 0.01
+  n_starts: 32
+  seed: 73
+  start_criterion: closest_to_reference
+  sigma_rotation_length_m: 0.1
+  ik: {}
+task:
+  mode: pos
+  start: {index: 0}
+  center: [0.5, 0.0, 0.5]
+  L_m: 0.1
+  anchor: [0.0, 0.0]
+  plane: {e1: [1, 0, 0], e2: [0, 1, 0]}
+  orientation: axis5
+  orientation_gains: {K_r: 50.0, D_tilt: 5.0}
+  tool_axis_local: [0, 0, 1]
+  tool_direction_world: inward_plane_normal
+  position_mode: xyz
+pic:
+  decomposition: none
+  lambda: [1600.0, 1600.0, 1600.0]
+  s_max: 10.0
+  s0: 5.0
+  delta_s_frac: 0.1
+  delta_z: 0.01
+  eta: 1.0e-6
+  step: quintic
+  null_space: {enabled: true, d_q: 5.0}
+  torque_limit: {clip: true}
+  gravity_comp: nominal
+  joint_friction_feedforward: {enabled: false}
+  use_f: true
+disturbance: {enabled: false, pulses: []}

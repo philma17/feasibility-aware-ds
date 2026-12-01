@@ -14,6 +14,13 @@ FIXED_VARIANTS = {
     "FR3_fixed_J1_J5": ("fr3_fixed_j1_j5.xml", (1, 5)),
     "FR3_fixed_J5_J6_J7": ("fr3_fixed_j5_j6_j7.xml", (5, 6, 7)),
 }
+
+FIXED_ANGLE_OVERRIDES_RAD = {
+    "FR3_fixed_J2": {2: 0.4},
+    "FR3_fixed_J4": {4: -1.75},
+    "FR3_fixed_J6": {6: 1.8},
+}
+
 MASS_VARIANTS = {
     "FR3_link3_mass_150pct": ("fr3_link3_mass_150pct.xml", "fr3_link3", 1.5),
     "FR3_link3_mass_200pct": ("fr3_link3_mass_200pct.xml", "fr3_link3", 2.0),

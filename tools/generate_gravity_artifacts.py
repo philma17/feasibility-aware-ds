@@ -7,7 +7,7 @@ import numpy as np
 GRAVITY_MODELS = {
     "FR3": None,
     "FR3_fixed_J3": None,
-    "FR3_fixed_J6": {"fr3_joint6": 1.57079},
+    "FR3_fixed_J6": None,
     "FR3_fixed_J3_J7": {"fr3_joint3": 0.0, "fr3_joint7": -0.7853},
     "UR5e": None,
 }

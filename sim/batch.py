@@ -19,6 +19,7 @@ from evaluation.aggregate import aggregate
 from evaluation.run_artifacts import write_csv, write_json
 from sim.ds import MULTISTART_DEFAULT, load_scenario, sample_starts
 from sim.pairs import comparison_configs, pairing_settings, plan_pair
+from sim.starts import initialization_settings
 
 START_FIELDS = (
     "start_id",
@@ -36,6 +37,9 @@ START_FIELDS = (
     "member",
     "pair_id",
     "initialization_status",
+    "initialization_mode",
+    "position_error_m",
+    "x0_margin_m",
 )
 
 
@@ -122,6 +126,9 @@ def refresh_start(output, row):
         row["q_start_rad"] = saved.get("q_start_rad")
         row["error"] = saved.get("error")
         row["initialization_status"] = saved.get("initialization_status")
+        row["initialization_mode"] = saved.get("initialization_mode", row.get("initialization_mode"))
+        for key in ("position_error_m", "x0_margin_m"):
+            row[key] = saved.get(key)
         row["ik_seed"] = saved.get("seeds", {}).get("ik", row["ik_seed"])
         for key in ("pair_id", "member"):
             row[key] = saved.get(key, row.get(key))
@@ -165,6 +172,7 @@ def run_batch(cfg, output, count, run_single, *, hashes, command_line, saved_row
         ]
     rows = [{**target, "robot": variant["robot"], "member": member,
              "pair_id": f"{comparison}_{target['start_id']}" if member else None,
+             "initialization_mode": (variant.get("initialization") or {}).get("mode"),
              "run_dir": f"{target['start_id']}/{member}" if member else target["start_id"]}
             for target in targets for member, variant in configs.items()]
     robot_hashes = {cfg["robot"]: hashes}
@@ -182,6 +190,7 @@ def run_batch(cfg, output, count, run_single, *, hashes, command_line, saved_row
     (output / "batch_config.yaml").write_text(
         yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8"
     )
+    uses_start_ik = saved_rows is None and any(initialization_settings(c) is None for c in configs.values())
     report = {
         "status": "incomplete",
         "created_utc": datetime.now(timezone.utc).isoformat(),
@@ -193,8 +202,8 @@ def run_batch(cfg, output, count, run_single, *, hashes, command_line, saved_row
         "input_sha256": hashes,
         "sampling": "saved starts.json" if saved_rows is not None else "uniform plotting.init_range; source NumPy default_rng",
         "start_seed": rows[0]["start_seed"],
-        "ik_seed": cfg["sim"]["seed"] if saved_rows is None else None,
-        "ik_n_starts": cfg["sim"]["n_starts"] if saved_rows is None else 0,
+        "ik_seed": cfg["sim"]["seed"] if uses_start_ik else None,
+        "ik_n_starts": cfg["sim"]["n_starts"] if uses_start_ik else 0,
     }
     if comparison:
         report.update(comparison=comparison, sigma_gap=posture["min_sigma_gap"] if posture else None,
@@ -219,8 +228,10 @@ def run_batch(cfg, output, count, run_single, *, hashes, command_line, saved_row
                 member = row["member"]
                 child = variants[member]
                 replay = {}
-                if comparison:
+                if member in pair:
                     replay["start_row"] = {**pair[member], "start_seed": row["start_seed"]}
+                elif comparison:
+                    replay["pair_member"] = {key: row[key] for key in ("member", "pair_id")}
                 elif saved_rows is not None:
                     replay["start_row"] = saved_rows[index]
                 try:

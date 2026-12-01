@@ -8,7 +8,7 @@ from pathlib import Path
 import mujoco
 import numpy as np
 from scipy.spatial.transform import Rotation
-from .fr3_variants import FIXED_VARIANTS, MASS_VARIANTS
+from .fr3_variants import FIXED_ANGLE_OVERRIDES_RAD, FIXED_VARIANTS, MASS_VARIANTS
 
 MENAGERIE_DIR = str(Path(__file__).resolve().parents[1] / "vendor")
 TAU_MAX_DOC = {
@@ -55,6 +55,7 @@ def _fr3_variant(name, filename, locked):
     """Keep physical references in original joint order after removing fixed joints."""
     # Reduced array indices must still use the limits of the original named axes.
     indices = [i for i, joint in enumerate(FR3.joints) if joint not in locked]
+    fixed_angles = FIXED_ANGLE_OVERRIDES_RAD.get(name, {})
     TAU_MAX_DOC[name] = (TAU_MAX_DOC["FR3"][0][indices], TAU_MAX_DOC["FR3"][1])
     return replace(
         FR3, name=name, mjcf=f"franka_fr3/{filename}",
@@ -63,9 +64,8 @@ def _fr3_variant(name, filename, locked):
         q_max_doc=tuple(FR3.q_max_doc[i] for i in indices),
         qd_max=tuple(FR3.qd_max[i] for i in indices),
         fixed_joints=tuple(
-            (joint, (FR3.q_min_doc[FR3.joints.index(joint)] +
-                     FR3.q_max_doc[FR3.joints.index(joint)]) / 2)
-            for joint in locked
+            (joint, fixed_angles.get(i + 1, (FR3.q_min_doc[i] + FR3.q_max_doc[i]) / 2))
+            for i, joint in enumerate(FR3.joints) if joint in locked
         ),
     )
 

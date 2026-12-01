@@ -112,7 +112,7 @@
                   <geom mesh="link5_1" material="white" class="visual"/>
                   <geom mesh="link5_2" material="black" class="visual"/>
                   <geom name="fr3_link5_collision" class="collision" mesh="link5_coll"/>
-                  <body name="fr3_link6" quat="0.21264035414377619 0.21264035414377619 -0.67437680846067749 0.67437680846067749" pos="0 0 0">
+                  <body name="fr3_link6" quat="0.43954462381734138 0.43954462381734138 -0.5538957696834953 0.5538957696834953" pos="0 0 0">
                     <inertial pos="0.0597131 -0.0410295 -0.0101693" quat="0.621301 0.552665 0.510011 0.220081"
                       mass="1.81704" diaginertia="0.0175039 0.0161123 0.00193529"/>
                     <geom mesh="link6_0" material="button_green" class="visual"/>

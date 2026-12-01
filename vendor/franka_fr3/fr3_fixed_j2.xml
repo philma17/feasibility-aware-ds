@@ -83,7 +83,7 @@
           <joint name="fr3_joint1" axis="0 0 1" range="-2.9007 2.9007" actuatorfrcrange="-87 87"/>
           <geom name="fr3_link1_collision" class="collision" mesh="link1_coll"/>
           <geom material="white" mesh="link1" class="visual"/>
-          <body name="fr3_link2" quat="1 -1 0 0">
+          <body name="fr3_link2" quat="0.69301172320583526 -0.69301172320583526 0.14048043101898117 0.14048043101898117" pos="0 0 0">
             <inertial pos="0.00318289 -0.0743222 0.00881461" quat="0.502599 0.584437 -0.465998 0.434366" mass="2.93554"
               diaginertia="0.0629567 0.0411924 0.0246371"/>
             <geom material="white" mesh="link2" class="visual"/>

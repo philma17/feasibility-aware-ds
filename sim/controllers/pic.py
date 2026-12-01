@@ -10,7 +10,7 @@ import mujoco
 import numpy as np
 from sim.ds import check_dims, ideal_rollout
 from sim.robot import rot_error, plane_component, gravity_torque, scaled_sigma_min, TAU_MAX_DOC
-from sim.sim import Case, execute_intervals, first_contact_at
+from sim.sim import Case, execute_intervals, first_contact_at, goal_stop
 from evaluation.metrics import peak_torque_ratio, tracking_metrics
 from . import Command
 from sim.disturbance import TCPForceEnvironment
@@ -247,10 +247,11 @@ def _run_source(
     N = int(round(T / dt))
     x0_n = case.x0_n
     dim = check_dims(ds, emb, x0_n)
-    X_id = ideal_rollout(ds, x0_n, dt, N, case.rate)
+    X_id = ideal_rollout(ds, x0_n, dt, N)
     P_id = emb.to_world(X_id)
-    v_peak = case.rate * emb.L
+    v_peak = emb.L
     goal = emb.to_world(np.zeros(dim))
+    radius = sp.success_frac * emb.L
     if case.tau_limit is not None:
         tau_lim = np.asarray(case.tau_limit, float)
     else:
@@ -275,6 +276,8 @@ def _run_source(
     d = mujoco.MjData(m)
     d.qpos[robot.qadr] = q0
     d.qvel[:] = 0.0
+    if case.qd_start is not None:
+        d.qvel[robot.dadr] = case.qd_start
     keys = (
         "P",
         "Xn",
@@ -381,8 +384,6 @@ def _run_source(
         S["P_ext"][k] = float(F_ext @ xd)
         S["dperp"][k] = dp
         S["f_norm"][k] = float(np.linalg.norm(f))
-        if k == N:
-            S["s"][k] = ctrl.s
         return (q, qd, J6, J_task, xd, omega, e_rot, basis, f)
 
     def command(k, state):
@@ -415,8 +416,9 @@ def _run_source(
         if not np.all(np.isfinite(d.qpos)):
             raise FloatingPointError(f"non-finite qpos at step {k}")
 
+    stop = goal_stop(sp, L["P"], goal, radius, ideal=P_id, velocity=L["XD"])
     try:
-        execute_intervals(
+        last = execute_intervals(
             m,
             d,
             N,
@@ -425,19 +427,36 @@ def _run_source(
             after_step=after_step,
             forward_before_observe=True,
             environment=environment,
+            stop=stop,
         )
     finally:
         m.opt.disableflags = old_flags
         d.qfrc_applied[:] = 0.0
+    end = N if stop is None else last[0]
+    reason = "time_limit" if stop is None else last[2] or "time_limit"
+    ideal_full = P_id if sp.termination != "time_limit" else None
+    if end < N:
+        states = slice(end + 1)
+        L = {key: value[states] for key, value in L.items()}
+        S = {key: value[states] for key, value in S.items()}
+        P_id, X_id = P_id[states], X_id[states]
+        if task_rank is not None:
+            task_rank = task_rank[states]
+        L["F_ext"][end] = 0.0
+        S["P_ext"][end] = 0.0
+    N = end
+    S["s"][N] = ctrl.s
     P, Q, QD = (L["P"], L["Q"], L["QD"])
     times = np.arange(N + 1) * dt
     mt = {"status": "not_requested"}
     if compute_tracking:
         mt, e_sync, g_dev = tracking_metrics(
-            P, P_id, goal, emb.L, times, sp.success_frac, emb.origin, emb.E
+            P, P_id, goal, emb.L, times, sp.success_frac, emb.origin, emb.E,
+            ideal_full=ideal_full, dt=dt,
         )
     dist = np.linalg.norm(P - goal, axis=1)
-    reached = np.flatnonzero(dist < sp.success_frac * emb.L)
+    reached = np.flatnonzero(dist < radius)
+    success = bool(dist[-1] < radius)
     # Terminal command rows are padding; only N intervals actually apply torque.
     TC, TA = (L["TAU_CMD"][:N], L["TAU_APP"][:N])
     clipped = np.abs(TC) > tau_lim + 1e-12
@@ -469,9 +488,10 @@ def _run_source(
             "null_d_q": null_d_q,
             "clip": bool(clip),
         },
-        "success": bool(dist[-1] < sp.success_frac * emb.L),
+        "success": success,
+        "termination_reason": reason,
         "final_dist_m": float(dist[-1]),
-        "success_threshold_m": float(sp.success_frac * emb.L),
+        "success_threshold_m": float(radius),
         "t_reach_s": float(reached[0] * dt) if len(reached) else None,
         "max_dist_after_pulse_m": None,
         "tracking": mt,
@@ -482,15 +502,15 @@ def _run_source(
             "s_final": float(S["s"][-1]),
             "n_clamp_steps": int(ctrl.n_clamp),
             "max_excursion_J": float(ctrl.max_excursion),
-            "min_beta_R": float(S["beta_R"][:N].min()),
+            "min_beta_R": float(S["beta_R"][:N].min()) if N else None,
             "n_beta_R_below_1_steps": int(np.sum(S["beta_R"][:N] < 1.0 - 1e-12)),
             "n_basis_kept_steps": int(ctrl.basis.n_kept),
         },
         "torque": {
             "limit_Nm": tau_lim.tolist(),
             "clip_enabled": bool(clip),
-            "max_abs_cmd_Nm": np.abs(TC).max(0).tolist(),
-            "max_abs_applied_Nm": np.abs(TA).max(0).tolist(),
+            "max_abs_cmd_Nm": np.abs(TC).max(0, initial=0.0).tolist(),
+            "max_abs_applied_Nm": np.abs(TA).max(0, initial=0.0).tolist(),
             "peak_cmd_ratio": peak_torque_ratio(TC, tau_lim),
             "peak_applied_ratio": peak_torque_ratio(TA, tau_lim),
             "n_clip_steps": int(np.sum(np.any(clipped, axis=1))),
@@ -501,12 +521,12 @@ def _run_source(
         "n_vel_limit_viol_steps": int(np.sum(np.any(vel_ratio > 1.0, axis=1))),
         "max_vel_ratio": float(vel_ratio.max()),
         "min_limit_margin_pct": float(min((robot.limit_margin_pct(qq).min() for qq in Q))),
-        "null_dim_min_max": [int(S["null_dim"][:N].min()), int(S["null_dim"][:N].max())],
+        "null_dim_min_max": [int(S["null_dim"][:N].min()), int(S["null_dim"][:N].max())] if N else None,
         "first_contact": first_contact,
         "energy": {
             "KE_max_J": float(S["KE"].max()),
             "KE_final_J": float(S["KE"][-1]),
-            "W_dW_max_J": float(dW.max()),
+            "W_dW_max_J": float(dW.max()) if N else None,
             "n_dW_positive_steps": int(np.sum(dW > 1e-09)),
             "sum_positive_dW_J": float(dW[dW > 0].sum()),
         },
@@ -560,6 +580,8 @@ def _run_source(
     }
     if compute_tracking:
         res["traj"].update(err_sync_plane=e_sync, geom_dev_plane=g_dev)
+    if ideal_full is not None and len(ideal_full) > len(P_id):
+        res["traj"]["P_ideal_full"] = ideal_full
     if task_rank is not None:
         res["traj"]["task_rank"] = task_rank
     if environment is not None:
