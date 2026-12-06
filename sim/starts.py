@@ -1,13 +1,16 @@
 """Validated nominal IK candidates and replayable initial states."""
 from __future__ import annotations
 
+from copy import deepcopy
 from hashlib import sha256
 
 import mujoco
 import numpy as np
-from evaluation.barrier import box_clearance
+from .geometry import box_clearance
 
-from .robot import FR3, IKResult, gravity_torque, mjcf_sha256, multistart_ik, scaled_sigma_min, servo_task_rows
+from .kinematics import IKResult, multistart_ik, scaled_sigma_min, servo_task_rows
+from .plant import gravity_torque, mjcf_sha256
+from .robot_models import FR3
 
 NO_IK = "keine gültige IK-Lösung gefunden"
 NO_PAIR = "kein ausreichend verschiedenes gültiges Paar gefunden"
@@ -77,8 +80,8 @@ class StartProblem:
         self.start_id = start_id
         self.q_ref = robot.reference_posture()
         self.position_mode = case.position_mode
-        self.orientation = cfg["task"].get("orientation", "none")
-        self.rotational_damping_task = self.orientation == "damped" and cfg["controller"] == "pic"
+        self.orientation = case.orientation
+        self.rotational_damping_task = self.orientation == "damped" and case.controller == "pic"
         self.seed = None
         if self.approach is None:
             digest = sha256(start_id.encode()).digest()
@@ -121,7 +124,7 @@ class StartProblem:
                 return False
         if self.scenario["obstacle_level"] is None:
             return True
-        x, _ = self.scenario["emb"].to_plane(p)
+        x, _ = self.scenario["emb"].world_to_model_with_offset(p)
         return self.tcp_outside_obstacle(x)
 
     def in_initial_set(self, x):
@@ -142,21 +145,22 @@ class StartProblem:
         sigma = scaled_sigma_min(rows, self.sp.sigma_rotation_length_m)
         return p, float(np.linalg.norm(delta)), ori, sigma
 
-    def record(self, q=None, *, qd=None, status="valid", initialization=None):
+    def build_start_row(self, q=None, *, qd=None, status="valid", initialization=None):
+        """Build a replay row from a measured posture or an unavailable status."""
         row = {
             "version": 1, "start_id": self.start_id, "status": status,
             "x0_n": self.scenario["x0"].tolist(), "tcp_start_m": self.p0.tolist(),
             "tcp_actual_m": None, "q_start_rad": None, "qd_start_rad_s": None,
             "q_ref_rad": self.q_ref.tolist(), "q_ref_source": self.robot.spec.mjcf + "#home",
             "ik_seed": self.seed, "base_ik_seed": self.sp.seed, "ik_n_starts": self.sp.n_starts,
-            "start_criterion": "closest_to_reference", "compatibility": self.compatibility,
+            "start_criterion": "closest_to_reference", "compatibility": deepcopy(self.compatibility),
         }
         if self.approach is not None:
             row.update(version=2, base_ik_seed=None, ik_n_starts=0, start_criterion="approach",
                        initialization=initialization)
         if q is not None:
             p, pe, oe, sigma = self.measure(q)
-            x, _ = self.scenario["emb"].to_plane(p)
+            x, _ = self.scenario["emb"].world_to_model_with_offset(p)
             full_order = FR3.joints if self.robot.spec.family == "FR3" else self.robot.spec.joints
             row.update(q_start_rad=q.tolist(), qd_start_rad_s=(np.zeros_like(q) if qd is None else qd).tolist(),
                        full_joint_names=list(full_order), q_start_full_rad=self.robot.full_angles(q),
@@ -165,6 +169,8 @@ class StartProblem:
                        x0_margin_m=x0_margin_m(self.scenario, x))
         return row
 
+    record = build_start_row
+
     @staticmethod
     def check_static_hold(case, start_id, start_row):
         """Check the chosen physical start without searching for another pose."""
@@ -172,7 +178,7 @@ class StartProblem:
         exceeded = np.flatnonzero(demand > case.tau_limit)
         if exceeded.size:
             problem = case.starts or StartProblem(case, start_id)
-            row = problem.record(case.q_start) if start_row is None else dict(start_row)
+            row = problem.build_start_row(case.q_start) if start_row is None else dict(start_row)
             row.update(status=STATIC_UNHOLDABLE, static_hold={
                 "gravity_abs_Nm": demand.tolist(),
                 "torque_limit_Nm": case.tau_limit.tolist(),
@@ -186,7 +192,7 @@ class StartProblem:
             raise ValueError("Invalid start angles or start in collision")
         p, pe, oe, sigma = self.measure(q)
         if approach is not None:
-            x, _ = self.scenario["emb"].to_plane(p)
+            x, _ = self.scenario["emb"].world_to_model_with_offset(p)
             if not self.in_initial_set(x):
                 raise ValueError("The saved handoff is outside X0")
             outside_tolerance = pe > approach["position_tol_m"] or oe > approach["orientation_tol_rad"]
@@ -228,7 +234,7 @@ class StartProblem:
                                             ("tcp_actual_m", "tcp_m")):
                 if not np.array_equal(row[start_key], report["last_state"][measured_key]):
                     raise ValueError(f"Saved handoff differs from the final approach state: {start_key}")
-        measured = self.record(result.q, qd=qd)
+        measured = self.build_start_row(result.q, qd=qd)
         for field in ("full_joint_names", "effective_fixed_joints_rad"):
             if row[field] != measured[field]:
                 raise ValueError(f"Start row differs from current model: {field}")
@@ -253,7 +259,7 @@ class StartProblem:
                                ori_tol=s.start_orientation_tol_rad, valid_candidate=valid,
                                extra_starts=extra_starts)
         if not result.converged:
-            raise StartUnavailable(self.record(status=NO_IK))
+            raise StartUnavailable(self.build_start_row(status=NO_IK))
         result.sigma_min = self.measure(result.q)[-1]
         return result
 
@@ -261,12 +267,12 @@ class StartProblem:
         """Select the lowest measured candidate before applying the configured thresholds."""
         distinct = [q for q in result.solutions if self.robot.distance_squared(q, result.q) > 1e-16]
         if not distinct:
-            return self.record(status=NO_PAIR)
+            return self.build_start_row(status=NO_PAIR)
         best = min(distinct, key=lambda q: self.measure(q)[-1])
         sigma = self.measure(best)[-1]
         drop = result.sigma_min - sigma
         if (drop > 0 and (gap is None or drop >= gap)
                 and (min_sigma_drop_fraction is None or drop >= min_sigma_drop_fraction * result.sigma_min)
                 and (max_sigma_min is None or sigma <= max_sigma_min)):
-            return self.record(best)
-        return {**self.record(status=NO_PAIR), "lowest_distinct_candidate_sigma_min": sigma}
+            return self.build_start_row(best)
+        return {**self.build_start_row(status=NO_PAIR), "lowest_distinct_candidate_sigma_min": sigma}

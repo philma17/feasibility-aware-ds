@@ -42,8 +42,9 @@ python -B -m evaluation.plots results/my_batch --start-id start_001
 Choose a completed start from `runs.csv`. Repeat `--start-id` to overlay runs.
 The figure is saved to `results/my_batch/plots/trajectory_selected.png`.
 
-For barrier plots, place the matching
-`model_b.pth` alongside `model_f.pth` or pass `--barrier-model PATH`.
+For barrier plots, place the matching `model_b.pth` alongside `model_f.pth`
+before the run so the manifest records its hash. `--barrier-model PATH` can
+locate another copy of that checkpoint with the matching `model_f.pth` beside it.
 
 ## Start posture and orientation
 

@@ -10,7 +10,7 @@ from uuid import uuid4
 import yaml
 
 import experiment
-from evaluation.run_artifacts import write_json
+from evaluation.run_artifacts import write_json, write_text
 from experiment import input_hashes, load_config
 from sim.ds import ROOT, input_path, model_catalog
 from sim.sim import build_case, search_placement
@@ -39,7 +39,7 @@ def check_placement(cfg, output):
         output.mkdir(parents=True, exist_ok=False)
         write_json(output / "placement_search.json", report)
         if selected is not None:
-            (output / "placement.yaml").write_text(yaml.safe_dump(selected, sort_keys=False), encoding="utf-8")
+            write_text(output / "placement.yaml", yaml.safe_dump(selected, sort_keys=False))
         print(f"Placement search: {report['status']} ({output.resolve()})")
     return 0 if selected is not None else 1
 
@@ -88,6 +88,7 @@ def main(argv=None):
         return 0
     if not args.config:
         parser.error("a configuration is required unless --list-models is used")
+    error_context = "Configuration error"
     try:
         cfg = load_config(args.config, args.set)
         if cfg.get("placement_search") is not None:
@@ -115,15 +116,11 @@ def main(argv=None):
             for warning in case.scenario["warnings"]:
                 print(f"Scenario warning: {warning}")
             return 0
-    except (ValueError, KeyError, TypeError, FileNotFoundError, NotImplementedError) as exc:
-        print(f"Configuration error: {exc}", file=sys.stderr)
-        return 2
-
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    output = args.output or ROOT / "results" / f"{stamp}_{cfg['controller']}_{uuid4().hex[:8]}"
-    command_line = list(sys.argv if argv is None else argv)
-    if args.runs is not None:
-        try:
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        output = args.output or ROOT / "results" / f"{stamp}_{cfg['controller']}_{uuid4().hex[:8]}"
+        command_line = list(sys.argv if argv is None else argv)
+        if args.runs is not None:
+            error_context = "Batch configuration error"
             return run_batch(
                 cfg,
                 output,
@@ -133,11 +130,11 @@ def main(argv=None):
                 command_line=command_line,
                 saved_rows=rows, hash_inputs=input_hashes,
             )
-        except (ValueError, KeyError, TypeError, FileNotFoundError, NotImplementedError) as exc:
-            print(f"Batch configuration error: {exc}", file=sys.stderr)
-            return 2
+    except (ValueError, KeyError, TypeError, FileNotFoundError, NotImplementedError) as exc:
+        print(f"{error_context}: {exc}", file=sys.stderr)
+        return 2
     return experiment.run_single(cfg, output, hashes=hashes, command_line=command_line, **replay)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())

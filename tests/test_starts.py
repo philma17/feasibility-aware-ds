@@ -26,10 +26,28 @@ from sim.robot import (
     synthetic_frictionloss, task_rows,
 )
 from sim.starts import APPROACH_FAILED, NO_IK, NO_PAIR, OUTSIDE_X0, STATIC_UNHOLDABLE, StartProblem, StartUnavailable
+from tools.generate_fr3_variants import MODEL_DIR, generated_models, matches_generated_xml
 from tools.generate_gravity_artifacts import GRAVITY_MODELS
 
 
+def assert_same_trajectory(expected, actual):
+    with np.load(expected, allow_pickle=False) as left, np.load(actual, allow_pickle=False) as right:
+        if set(left.files) != set(right.files):
+            raise AssertionError(f"Trajectory fields differ: {set(left.files) ^ set(right.files)}")
+        for field in left.files:
+            np.testing.assert_array_equal(left[field], right[field], err_msg=field, strict=True)
+
+
 class StartTests(unittest.TestCase):
+    def test_fr3_variants_match_generated_assets(self):
+        for name, generated in generated_models().items():
+            with self.subTest(model=name):
+                committed = (MODEL_DIR / name).read_text(encoding="utf-8")
+                self.assertTrue(matches_generated_xml(committed, generated))
+                changed = generated.replace('name="fr3_link4"', 'name="changed_link4"', 1)
+                self.assertNotEqual(changed, generated)
+                self.assertFalse(matches_generated_xml(changed, generated))
+
     def test_locking_the_base_preserves_home_self_contact_filter(self):
         for name in ("FR3", "FR3_fixed_J1", "FR3_fixed_J1_J3", "FR3_fixed_J1_J5"):
             with self.subTest(name=name):
@@ -615,8 +633,9 @@ class PerturbationSmokeTests(unittest.TestCase):
                 self.assertEqual(main([config, "--set", "perturbation.duration_s=0.001", "--runs", "1",
                                        "--start-list", str(pushed / "starts.json"), "--output", str(batch)]), 0)
             replayed = batch / "start_000"
-            self.assertEqual((pushed / "traj.npz").read_bytes(), (replayed / "traj.npz").read_bytes())
-            self.assertEqual((pushed / "metrics.json").read_bytes(), (replayed / "metrics.json").read_bytes())
+            assert_same_trajectory(pushed / "traj.npz", replayed / "traj.npz")
+            self.assertEqual(json.loads((pushed / "metrics.json").read_text()),
+                             json.loads((replayed / "metrics.json").read_text()))
             self.assertIn("min_green_clearance_m", (batch / "runs.csv").read_text().splitlines()[0])
 
     def test_smoke_perturbation_robot_task_and_controller_matrix(self):
@@ -684,7 +703,7 @@ class HeadroomSmokeTests(unittest.TestCase):
             self.assertEqual(run_single(cfg, uniform, start_row=row), 0)
             cfg["plant"].update(torque_limit_mode="headroom", headroom_k=1.0)
             self.assertEqual(run_single(cfg, headroom, start_row=row), 0)
-            self.assertEqual((uniform / "traj.npz").read_bytes(), (headroom / "traj.npz").read_bytes())
+            assert_same_trajectory(uniform / "traj.npz", headroom / "traj.npz")
 
     def test_smoke_headroom_uses_effective_frictionloss(self):
         name = "FR3_fixed_J3"
@@ -788,6 +807,5 @@ class HeadroomSmokeTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             changed = Path(tmp) / "FR3.json"
             changed.write_text(json.dumps(envelope))
-            with patch("sim.robot.gravity_artifact_path", return_value=changed):
-                with self.assertRaisesRegex(ValueError, "artifact hash mismatch"):
-                    load_gravity_artifact(Robot(ROBOTS["FR3"]))
+            with self.assertRaisesRegex(ValueError, "artifact hash mismatch"):
+                load_gravity_artifact(Robot(ROBOTS["FR3"]), path=changed)

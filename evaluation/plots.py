@@ -7,21 +7,20 @@ import csv
 import json
 from pathlib import Path
 
-import matplotlib
-
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
+from matplotlib import colormaps
+from matplotlib.backends.backend_agg import FigureCanvasAgg
+from matplotlib.figure import Figure
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch, Polygon
 import numpy as np
 
-from evaluation.metrics import UnsafeSet
-from evaluation.run_artifacts import read_trajectory
+from sim.geometry import UnsafeSet, domain_box, model_to_world
+from evaluation.run_artifacts import read_trajectory, write_json
 from evaluation.barrier import (
-    barrier_values, domain_box, evaluate_run, file_sha256, model_to_world,
+    barrier_values, evaluate_run, file_sha256,
     recorded_model_hashes, resolve_barrier_model, saved_model_inputs,
 )
-from evaluation.aggregate import EVENTS, event_value
+from evaluation.report import EVENTS, event_value
 
 
 def task_plane_mm(points, embedding):
@@ -40,7 +39,7 @@ def task_plane_mm(points, embedding):
     if not np.isfinite(points).all():
         raise ValueError("Trajectory must be finite")
     # Same projection as LfD_sim/experiments/run_pic.py::figure:
-    # 1000 * L * (to_plane(points) - anchor_n). L and anchor cancel here.
+    # 1000 * L * (world_to_model_with_offset(points) - anchor_n). L and anchor cancel here.
     return 1000.0 * ((points - origin) @ axes)
 
 
@@ -129,11 +128,13 @@ def draw_regions(ax, spec, embedding, displayed_axes, paths, barrier_model):
     return handles
 
 
-def experiment_setting(cfg):
-    """Describe nominal plant conditions only when the recorded settings establish them."""
-    p = cfg["plant"]
-    nominal = p["friction_enabled"] and all(
-        p[k] == 1
+def experiment_setting(cfg, manifest=None):
+    """Label the saved experiment using the effective plant and pulse settings."""
+    saved = manifest or {}
+    plant = saved.get("plant") or {}
+    p = plant.get("requested") or cfg.get("plant") or {}
+    nominal = p.get("friction_enabled", True) and all(
+        p.get(k, 1) == 1
         for k in (
             "dof_frictionloss_scale",
             "dof_damping_scale",
@@ -143,8 +144,11 @@ def experiment_setting(cfg):
             "torque_limit_scale",
         )
     )
-    nominal = nominal and p["synthetic_friction"] is None and p["com_shift"] is None
-    nominal = nominal and not cfg["disturbance"]["enabled"]
+    nominal = nominal and p.get("synthetic_friction") in (None, "none") and p.get("com_shift") is None
+    nominal = nominal and p.get("torque_limit_mode", "uniform") == "uniform"
+    disturbance = saved.get("disturbance") or cfg.get("disturbance") or {}
+    perturbation = cfg.get("perturbation") or {}
+    nominal = nominal and not (disturbance.get("enabled") or saved.get("perturbation") or perturbation.get("enabled"))
     return "Nominal" if nominal else "Configured"
 
 
@@ -186,6 +190,7 @@ def load_plot_run(run_dir, barrier_model=None, start_id=None):
         "displayed_axes": displayed_axes,
         "measured_world": measured_world,
         "ideal_world": ideal_world,
+        "trajectory": arrays,
         "barrier_model": barrier_model,
         "plot_inputs": plot_inputs,
     }
@@ -203,7 +208,7 @@ def draw_trajectories(runs, path, selection=None):
             run["manifest"]["model"] != first["manifest"]["model"]
             or run["embedding"] != emb
             or run["spec"] != first["spec"]
-            or experiment_setting(run["cfg"]) != experiment_setting(first["cfg"])
+            or experiment_setting(run["cfg"], run["manifest"]) != experiment_setting(first["cfg"], first["manifest"])
             or run["plot_inputs"] != first["plot_inputs"]
         ):
             raise ValueError("Overlay requires the same model, embedding and plot inputs")
@@ -214,7 +219,9 @@ def draw_trajectories(runs, path, selection=None):
         "runs": [{k: run[k] for k in ("start_id", "run_dir")} for run in runs],
     }
 
-    fig, ax = plt.subplots(figsize=(7, 6), layout="constrained")
+    fig = Figure(figsize=(7, 6), layout="constrained")
+    FigureCanvasAgg(fig)
+    ax = fig.subplots()
     try:
         regions = draw_regions(
             ax,
@@ -231,7 +238,7 @@ def draw_trajectories(runs, path, selection=None):
                 Line2D([], [], color="black", ls="--", lw=1.2, label="Ideal DS"),
                 Line2D([], [], color="black", lw=1.8, label="Robot Path"),
             ]
-        colors = plt.get_cmap("tab20" if len(runs) > 10 else "tab10")
+        colors = colormaps["tab20" if len(runs) > 10 else "tab10"]
         for i, run in enumerate(runs):
             color = colors(i % colors.N)
             ideal = 1000 * run["ideal_world"][:, displayed_axes]
@@ -260,7 +267,7 @@ def draw_trajectories(runs, path, selection=None):
             ylabel=rf"${names[displayed_axes[1]]}\,[\mathrm{{mm}}]$",
             title=(
                 f"{first['package']['shape']} / {', '.join(robot_names)} / "
-                f"{experiment_setting(first['cfg'])}"
+                f"{experiment_setting(first['cfg'], first['manifest'])}"
             ),
         )
         ax.set_aspect("equal", adjustable="box")
@@ -274,7 +281,7 @@ def draw_trajectories(runs, path, selection=None):
         path.parent.mkdir(parents=True, exist_ok=True)
         fig.savefig(path, dpi=150, metadata={"Description": json.dumps(plot_inputs)})
     finally:
-        plt.close(fig)
+        fig.clear()
     return path
 
 
@@ -284,9 +291,7 @@ def plot_trajectory(run_dir, barrier_model=None):
     report = evaluate_run(run_dir, run["barrier_model"]) if run["barrier_model"] is not None else None
     path = draw_trajectories([run], Path(run_dir) / "plots" / "trajectory.png")
     if report is not None:
-        path.with_name("barrier.json").write_text(
-            json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8"
-        )
+        write_json(path.with_name("barrier.json"), report)
         print_barrier_events(report)
     return path
 
@@ -295,20 +300,20 @@ def post_pulse_ideal_rollout(run):
     """Plot-only DS continuation from the state after the last forced physics interval."""
     from sim.ds import ideal_rollout, load_scenario, restart_ideal
 
-    with np.load(Path(run["run_dir"]) / "traj.npz", allow_pickle=False) as tr:
-        t = tr["t"]
-        prefix = "physics_" if "physics_F_ext" in tr else ""
-        force, times, positions = (tr[prefix + key] for key in ("F_ext", "t", "P"))
-        active = np.flatnonzero(np.any(force[:-1] != 0, axis=1))
-        if not len(active):
-            raise ValueError("Post-pulse DS rollout requires a logged external force pulse")
-        # Force row k acts over [times[k], times[k+1]); its end state is k+1.
-        last = int(active[-1])
-        end = last + 1
-        end_s, point = float(times[end]), positions[end].copy()
-        last_force_start_s = float(times[last])
-        if np.any(force[end] != 0):
-            raise ValueError("External force must be zero at the post-pulse state")
+    tr = run["trajectory"]
+    t = tr["t"]
+    prefix = "physics_" if "physics_F_ext" in tr else ""
+    force, times, positions = (tr[prefix + key] for key in ("F_ext", "t", "P"))
+    active = np.flatnonzero(np.any(force[:-1] != 0, axis=1))
+    if not len(active):
+        raise ValueError("Post-pulse DS rollout requires a logged external force pulse")
+    # Force row k acts over [times[k], times[k+1]); its end state is k+1.
+    last = int(active[-1])
+    end = last + 1
+    end_s, point = float(times[end]), positions[end].copy()
+    last_force_start_s = float(times[last])
+    if np.any(force[end] != 0):
+        raise ValueError("External force must be zero at the post-pulse state")
 
     scenario = load_scenario(run["cfg"])
     dt = float(run["cfg"]["sim"]["dt"])
@@ -354,7 +359,9 @@ def plot_nominal_perturbed(nominal_dir, perturbed_dir, path, barrier_model, onse
         raise ValueError("Paired runs must share the original ideal DS rollout")
     axes, emb = nominal["displayed_axes"], nominal["embedding"]
     post_pulse, rollout_metadata = post_pulse_ideal_rollout(perturbed)
-    fig, ax = plt.subplots(figsize=(8, 7), layout="constrained")
+    fig = Figure(figsize=(8, 7), layout="constrained")
+    FigureCanvasAgg(fig)
+    ax = fig.subplots()
     try:
         regions = draw_regions(ax, nominal["spec"], emb, axes,
                                [nominal["measured_world"], perturbed["measured_world"],
@@ -372,8 +379,7 @@ def plot_nominal_perturbed(nominal_dir, perturbed_dir, path, barrier_model, onse
         goal = 1000 * model_to_world(np.zeros(2), emb)[axes]
         ax.plot(*goal, marker="*", color="black", ms=10, ls="none", label="Goal", zorder=5)
         if onset_s is not None:
-            with np.load(Path(perturbed_dir) / "traj.npz") as tr:
-                k = int(np.argmin(np.abs(tr["t"] - onset_s)))
+            k = int(np.argmin(np.abs(perturbed["trajectory"]["t"] - onset_s)))
             point = 1000 * perturbed["measured_world"][k, axes]
             ax.plot(*point, marker="x", color="black", ms=6, ls="none",
                     label="Disturbance applied", zorder=6)
@@ -396,7 +402,7 @@ def plot_nominal_perturbed(nominal_dir, perturbed_dir, path, barrier_model, onse
             "post_pulse_ideal_rollout": rollout_metadata,
         })})
     finally:
-        plt.close(fig)
+        fig.clear()
     return path
 
 
@@ -467,9 +473,7 @@ def plot_batch(batch_dir, barrier_model=None, *, start_ids=None, event=None, mem
     reports = [evaluate_run(run["run_dir"], run["barrier_model"], run["start_id"])
                for run in runs if run["barrier_model"] is not None]
     if reports:
-        path.with_suffix(".barrier.json").write_text(
-            json.dumps({"runs": reports}, indent=2, allow_nan=False) + "\n", encoding="utf-8"
-        )
+        write_json(path.with_suffix(".barrier.json"), {"runs": reports})
         for report in reports:
             print_barrier_events(report)
     return path
@@ -487,7 +491,7 @@ def main(argv=None):
     parser.add_argument(
         "--barrier-model",
         type=Path,
-        help="trusted local model_b.pth; default: beside the run's model_f.pth",
+        help="model_b.pth matching the archived hash; default: beside the run's model_f.pth",
     )
     args = parser.parse_args(argv)
     try:

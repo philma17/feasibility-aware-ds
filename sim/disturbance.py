@@ -9,6 +9,8 @@ from contextlib import contextmanager
 import numpy as np
 import mujoco
 
+from .trajectory import arclength, pulse_interval
+
 
 def perturbation_settings(cfg, start_id=None):
     """Resolve the YAML defaults and optional overrides for one start."""
@@ -44,21 +46,8 @@ def number(value, name, *, minimum=0.0):
     return float(value)
 
 
-def pulse_interval(pulse, timestep, n_intervals):
-    start = pulse["t_start_s"]
-    duration = pulse["duration_s"]
-    k, steps = round(start / timestep), round(duration / timestep)
-    if (steps < 1 or k < 0 or k + steps > n_intervals
-            or not np.isclose(start / timestep, k, rtol=0, atol=1e-8)
-            or not np.isclose(duration / timestep, steps, rtol=0, atol=1e-8)):
-        raise ValueError("Perturbation start and duration must fit the simulation on the physics grid")
-    return k, k + steps
-
-
 def plan_pulse(case, control, settings):
     """Resolve one time-grid trigger and one world direction from the matched control."""
-    from evaluation.metrics import arclength
-
     trigger = settings.get("trigger")
     ideal, t = control["P_ideal"], control["t"]
     dt = case.sp.dt

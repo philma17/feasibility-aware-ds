@@ -7,6 +7,7 @@ from importlib.metadata import version
 import json
 from pathlib import Path
 import platform
+import shutil
 import subprocess
 import sys
 import time
@@ -17,13 +18,15 @@ import yaml
 
 from evaluation.barrier import RegionClearance, resolve_barrier_model
 from evaluation.metrics import evaluate_saved_run
-from evaluation.run_artifacts import sha256, write_json
+from evaluation.run_artifacts import sha256, write_json, write_text, write_trajectory
+from sim.approach import approach_home
 from sim.disturbance import calibrate_pulse, number, perturbation_settings, plan_pulse, pulse_interval
 from sim.ds import ROOT, demo_files, input_path, model_catalog, restart_ideal
-from sim.robot import MENAGERIE_DIR, ROBOTS, gravity_artifact_path
-from sim.sim import build_case, replay_config, termination_mode
+from sim.plant import gravity_artifact_path
+from sim.robot_models import MENAGERIE_DIR, ROBOTS
+from sim.sim import build_resolved_case, replay_config, sim_params, termination_mode
 from sim.starts import STATIC_UNHOLDABLE, StartProblem, StartUnavailable, initialization_settings
-from sim.controllers import pic, servo
+from sim.controllers import ControllerResult, pic, servo
 
 
 CONTROLLERS = {"pic": (pic, pic.validate_config), "servo": (servo, None)}
@@ -42,6 +45,7 @@ def load_config(path, overrides=()):
         cfg = yaml.safe_load(handle)
     if not isinstance(cfg, dict):
         raise ValueError("Experiment configuration must be a mapping")
+    cfg.setdefault("disturbance", {"enabled": False, "pulses": []})
     # Historical YAMLs can be reused with the model's native velocity.
     cfg.pop("time_rate", None)
     cfg.pop("ds_speed_factor", None)
@@ -146,10 +150,19 @@ def input_hashes(cfg):
 
 
 def git_state():
+    executable = shutil.which("git")
+    if executable is None:
+        return {"commit": None, "status": None}
+    executable = str(Path(executable).resolve())
+
     def git(*args):
-        result = subprocess.run(
-            ["git", "-C", str(ROOT), *args], capture_output=True, text=True, check=False
-        )
+        try:
+            result = subprocess.run(
+                [executable, "--no-optional-locks", "-C", str(ROOT), *args],
+                capture_output=True, encoding="utf-8", errors="replace", timeout=10, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
         return result.stdout.strip() if result.returncode == 0 else None
 
     return {
@@ -158,17 +171,13 @@ def git_state():
     }
 
 
-def simulate(case, controller, compute_tracking, *, log_recovery=False):
-    if controller is pic:
-        return pic.run(case, compute_tracking=compute_tracking)
-    if log_recovery:
-        return servo.run(case, log_recovery=True)
-    return controller.run(case)
+def simulate(case, controller, compute_tracking, *, log_recovery=False) -> ControllerResult:
+    return controller.run(case, compute_tracking=compute_tracking, log_recovery=log_recovery)
 
 
 def run_perturbation(case, controller, settings, saved, manifest, compute_tracking):
     """Use the normal controller for the matched control, calibration trials and saved run."""
-    if case.cfg["disturbance"]["enabled"]:
+    if case.disturbance_enabled:
         raise ValueError("Enable either disturbance or perturbation for a run")
     if case.sp.termination != "time_limit":
         raise ValueError("Matched perturbation trials require sim.termination: time_limit")
@@ -207,7 +216,7 @@ def run_perturbation(case, controller, settings, saved, manifest, compute_tracki
     control = simulate(replace(case), controller, False)["traj"]
 
     def disturbed_case(pulse):
-        return replace(case, cfg={**case.cfg, "disturbance": {"enabled": True, "pulses": [pulse]}})
+        return replace(case, pulses=(pulse,))
 
     if saved is None:
         pulse, direction = plan_pulse(case, control, settings)
@@ -253,17 +262,8 @@ def run_perturbation(case, controller, settings, saved, manifest, compute_tracki
     return result, plan
 
 
-def run_single(cfg, output, *, hashes=None, command_line=None, start_id=None,
-               study=None, compute_tracking=True, start_row=None, pair_member=None):
-    """Build and simulate one experiment, then record raw and optional derived outputs."""
-    output = Path(output)
-    hashes = input_hashes(cfg) if hashes is None else hashes
-    controller, _ = select_controller(cfg)
-    try:
-        output.mkdir(parents=True, exist_ok=False)
-    except FileExistsError:
-        print(f"Output directory already exists: {output}", file=sys.stderr)
-        return 2
+def _run_provenance(cfg, hashes, command_line, start_id, study, pair_member):
+    """Record effective inputs and implementation identity for replay."""
     ignored = []
     if "clear_every" in cfg["sim"]:
         ignored.append("sim.clear_every")
@@ -271,15 +271,8 @@ def run_single(cfg, output, *, hashes=None, command_line=None, start_id=None,
     torque_config = pic_config.get("torque_limit") if isinstance(pic_config, dict) else None
     if isinstance(torque_config, dict) and "source" in torque_config:
         ignored.append("pic.torque_limit.source")
-    if start_row is not None:
-        start_id = start_row["start_id"] if start_id is None else start_id
-        cfg = replay_config(cfg, start_row)
-    approach = initialization_settings(cfg)
-    if approach is not None:
-        cfg = {**cfg, "initialization": approach}
-    if cfg.get("failure_analysis"):
-        cfg = {**cfg, "sim": {**cfg["sim"], "termination": termination_mode(cfg)}}
     start = cfg["task"].get("start")
+    simulation = sim_params(cfg)
     sampling_seed = ((cfg.get("multistart") or {}).get("seed", 0)
                      if isinstance(start, dict) and "index" in start else None)
     manifest = {
@@ -289,14 +282,14 @@ def run_single(cfg, output, *, hashes=None, command_line=None, start_id=None,
         "controller": cfg["controller"],
         "model": cfg["model"],
         "robot": cfg["robot"],
-        "seed": cfg["sim"]["seed"],
-        "seeds": {"ik": cfg["sim"]["seed"], "start_sampling": sampling_seed},
+        "seed": simulation.seed,
+        "seeds": {"ik": simulation.seed, "start_sampling": sampling_seed},
         "disturbance": cfg["disturbance"],
         "ignored_config_keys": ignored,
         "evaluation_schema": 2,
         "task_orientation": cfg["task"].get("orientation", "none"),
         "task_position_mode": cfg["task"].get("position_mode", "xyz"),
-        "sigma_rotation_length_m": cfg["sim"].get("sigma_rotation_length_m", 1.0),
+        "sigma_rotation_length_m": simulation.sigma_rotation_length_m,
         "git": git_state(),
         "command_line": list(sys.argv if command_line is None else command_line),
         "python": platform.python_version(),
@@ -327,88 +320,149 @@ def run_single(cfg, output, *, hashes=None, command_line=None, start_id=None,
         manifest.update(pair_member)
     for filename in ("main.py", "experiment.py"):
         manifest["implementation_sha256"][filename] = sha256(ROOT / filename)
-    # Write provenance before start resolution so failed starts leave an auditable record.
-    write_json(output / "manifest.json", manifest)
-    config_path = output / "config_resolved.yaml"
-    config_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
-    manifest["artifact_sha256"] = {config_path.name: sha256(config_path)}
+    return manifest, sampling_seed
+
+
+def _save_start(output, manifest, row, sampling_seed, pair_member):
+    if pair_member is not None:
+        row.update(pair_member)
+    manifest["start_id"] = row["start_id"]
+    manifest["seeds"]["ik"] = row["ik_seed"]
+    row.setdefault("start_seed", sampling_seed)
+    manifest["seeds"]["start_sampling"] = row["start_seed"]
+    for key in ("member", "pair_id"):
+        if row.get(key):
+            manifest[key] = row[key]
+    manifest["initialization_status"] = row["status"]
+    manifest["sigma_min_start"] = row.get("sigma_min_start")
+    if "initialization_mode" in manifest:
+        manifest["fixed_joints_rad"] = row["compatibility"]["fixed_joints_rad"]
+        for key in ("position_error_m", "x0_margin_m"):
+            manifest[key] = row.get(key)
+    if "initialization" in row:
+        manifest["initialization"] = row["initialization"]
+        manifest["qd_start_rad_s"] = row["qd_start_rad_s"]
+    write_json(output / "starts.json", [row])
+    manifest["artifact_sha256"]["starts.json"] = sha256(output / "starts.json")
+
+
+def _record_case(manifest, case):
+    manifest.update(
+        robot_model={
+            "mjcf": str(Path("vendor") / case.robot.spec.mjcf),
+            "joint_names": list(case.robot.spec.joints),
+            "fixed_joints_rad": dict(case.robot.spec.fixed_joints),
+            "tcp_site": case.robot.spec.site,
+            "arm_dof": case.robot.n,
+            "q_min_rad": case.robot.q_min.tolist(),
+            "q_max_rad": case.robot.q_max.tolist(),
+            "qd_max_rad_s": case.robot.qd_max.tolist(),
+            "acceleration_reference_rad_s2": case.robot.spec.acceleration_reference_rad_s2,
+        },
+        q_start_rad=case.q_start.tolist(),
+        evaluation_inputs={
+            "domain": case.scenario["domain"],
+            "unsafe": case.unsafe.spec if case.unsafe is not None else None,
+            "clearance_status": case.scenario["unsafe_info"],
+            "torque_limit_Nm": case.tau_limit,
+        },
+        x0_n=case.x0_n.tolist(),
+        plant=case.plant_report,
+        scenario_warnings=case.scenario["warnings"],
+        normalization={
+            "ps_mm": case.sc.ps_mm,
+            "vs_mm_s": case.sc.vs_mm_s,
+            "rate_per_s": 1.0,
+        },
+        embedding={
+            "origin": case.emb.origin.tolist(),
+            "axes": case.emb.E.tolist(),
+            "L_m": case.emb.L,
+            "anchor_n": case.emb.anchor_n.tolist(),
+        },
+    )
+
+
+def _write_rollout(output, manifest, case, result):
+    trajectory = result["traj"]
+    write_trajectory(output, trajectory)
+    manifest["artifact_sha256"]["traj.npz"] = sha256(output / "traj.npz")
+    manifest["initial_state"] = case.initial_state
+    if case.initial_state is not None and "position_error_m" in case.initial_state:
+        for key in ("position_error_m", "x0_margin_m"):
+            manifest[key] = case.initial_state[key]
+    manifest["termination"] = {
+        "mode": case.sp.termination,
+        "reason": result["termination_reason"],
+        "duration_s": float(trajectory["t"][-1]),
+        "first_goal_entry_s": result["t_reach_s"],
+        "final_distance_m": result["final_dist_m"],
+        "final_state": {"q_rad": trajectory["Q"][-1], "qd_rad_s": trajectory["QD"][-1],
+                        "tcp_m": trajectory["P"][-1]},
+    }
+    if result["termination_reason"] == "goal_settled":
+        window = slice(-case.sp.goal_settle_steps - 1, None)
+        manifest["termination"].update(
+            hold_window_start_s=float(trajectory["t"][window][0]),
+            hold_window_max_abs_qdot_rad_s=float(np.abs(trajectory["QD"][window]).max()),
+        )
+    write_json(output / "controller.json", {k: v for k, v in result.items() if k != "traj"})
+    manifest["artifact_sha256"]["controller.json"] = sha256(output / "controller.json")
+
+
+def run_single(cfg, output, *, hashes=None, command_line=None, start_id=None,
+               study=None, compute_tracking=True, start_row=None, pair_member=None):
+    """Build and simulate one experiment, then record raw and optional derived outputs."""
+    output = Path(output)
+    hashes = input_hashes(cfg) if hashes is None else hashes
+    controller, _ = select_controller(cfg)
+    try:
+        output.mkdir(parents=True, exist_ok=False)
+    except FileExistsError:
+        print(f"Output directory already exists: {output}", file=sys.stderr)
+        return 2
     started = time.perf_counter()
-    stage = "approach" if approach is not None else "start_ik"
+    stage = "run_setup"
+    manifest = {"status": "incomplete", "model": cfg.get("model"), "robot": cfg.get("robot"),
+                "controller": cfg.get("controller"), "start_id": start_id}
     case = None
     row = None
-
-    def save_start(row):
-        if pair_member is not None:
-            row.update(pair_member)
-        manifest["start_id"] = row["start_id"]
-        manifest["seeds"]["ik"] = row["ik_seed"]
-        row.setdefault("start_seed", sampling_seed)
-        manifest["seeds"]["start_sampling"] = row["start_seed"]
-        for key in ("member", "pair_id"):
-            if row.get(key):
-                manifest[key] = row[key]
-        manifest["initialization_status"] = row["status"]
-        manifest["sigma_min_start"] = row.get("sigma_min_start")
-        if "initialization_mode" in manifest:
-            manifest["fixed_joints_rad"] = row["compatibility"]["fixed_joints_rad"]
-            for key in ("position_error_m", "x0_margin_m"):
-                manifest[key] = row.get(key)
-        if "initialization" in row:
-            manifest["initialization"] = row["initialization"]
-            manifest["qd_start_rad_s"] = row["qd_start_rad_s"]
-        write_json(output / "starts.json", [row])
-        manifest["artifact_sha256"]["starts.json"] = sha256(output / "starts.json")
-
     try:
+        if start_row is not None:
+            start_id = start_row["start_id"] if start_id is None else start_id
+            cfg = replay_config(cfg, start_row)
+        approach = initialization_settings(cfg)
+        if approach is not None:
+            cfg = {**cfg, "initialization": approach}
+        if cfg.get("failure_analysis"):
+            cfg = {**cfg, "sim": {**cfg["sim"], "termination": termination_mode(cfg)}}
+        manifest, sampling_seed = _run_provenance(cfg, hashes, command_line, start_id, study, pair_member)
+        # Save provenance before resolving the start, including for unsuccessful runs.
+        write_json(output / "manifest.json", manifest)
+        config_path = output / "config_resolved.yaml"
+        write_text(config_path, yaml.safe_dump(cfg, sort_keys=False))
+        manifest["artifact_sha256"] = {config_path.name: sha256(config_path)}
+        stage = "approach" if approach is not None else "start_ik"
+
+        def save_start(record):
+            _save_start(output, manifest, record, sampling_seed, pair_member)
+
         if approach is not None and start_row is None:
-            case = build_case(cfg, start_id=start_id)
-            row = servo.approach(case)
+            case = build_resolved_case(cfg, start_id=start_id)
+            row = approach_home(case)
             save_start(row)
             stage = "controller_initialization"
             case.set_start(row["start_id"], row["q_start_rad"], qd=row["qd_start_rad_s"], start_row=row)
         elif start_row is None and cfg["sim"].get("start_criterion") != "closest_to_reference":
-            case = build_case(cfg)
+            case = build_resolved_case(cfg)
         else:
-            case = build_case(cfg, start_id=start_id, start_row=start_row)
-            row = case.starts.record(case.q_start) if start_row is None else dict(start_row)
+            case = build_resolved_case(cfg, start_id=start_id, start_row=start_row)
+            row = case.starts.build_start_row(case.q_start) if start_row is None else dict(start_row)
             if row["status"] == STATIC_UNHOLDABLE:
                 row["status"] = "valid"
                 row.pop("static_hold", None)
             save_start(row)
-        manifest.update(
-            robot_model={
-                "mjcf": str(Path("vendor") / case.robot.spec.mjcf),
-                "joint_names": list(case.robot.spec.joints),
-                "fixed_joints_rad": dict(case.robot.spec.fixed_joints),
-                "tcp_site": case.robot.spec.site,
-                "arm_dof": case.robot.n,
-                "q_min_rad": case.robot.q_min.tolist(),
-                "q_max_rad": case.robot.q_max.tolist(),
-                "qd_max_rad_s": case.robot.qd_max.tolist(),
-                "acceleration_reference_rad_s2": case.robot.spec.acceleration_reference_rad_s2,
-            },
-            q_start_rad=case.q_start.tolist(),
-            evaluation_inputs={
-                "domain": case.scenario["domain"],
-                "unsafe": case.unsafe.spec if case.unsafe is not None else None,
-                "clearance_status": case.scenario["unsafe_info"],
-                "torque_limit_Nm": case.tau_limit,
-            },
-            x0_n=case.x0_n.tolist(),
-            plant=case.plant_report,
-            scenario_warnings=case.scenario["warnings"],
-            normalization={
-                "ps_mm": case.sc.ps_mm,
-                "vs_mm_s": case.sc.vs_mm_s,
-                "rate_per_s": 1.0,
-            },
-            embedding={
-                "origin": case.emb.origin.tolist(),
-                "axes": case.emb.E.tolist(),
-                "L_m": case.emb.L,
-                "anchor_n": case.emb.anchor_n.tolist(),
-            },
-        )
+        _record_case(manifest, case)
         write_json(output / "manifest.json", manifest)
         horizon = "up to " if case.sp.termination != "time_limit" else ""
         print(
@@ -416,7 +470,8 @@ def run_single(cfg, output, *, hashes=None, command_line=None, start_id=None,
             f"{horizon}{case.sp.T_max:g} s at dt={case.sp.dt:g} s",
             flush=True,
         )
-        stage = "simulation"
+        stage = "perturbation_setup"
+        start = cfg["task"].get("start")
         index = start.get("index", 0) if isinstance(start, dict) else 0
         identity = start_id or (row or {}).get("start_id") or f"start_{int(index):03d}"
         settings = perturbation_settings(cfg, identity)
@@ -425,39 +480,17 @@ def run_single(cfg, output, *, hashes=None, command_line=None, start_id=None,
             stage = "perturbation"
             result, plan = run_perturbation(case, controller, settings, frozen, manifest, compute_tracking)
             if row is None:
-                row = StartProblem(case, identity).record(case.q_start)
+                row = StartProblem(case, identity).build_start_row(case.q_start)
             # Preserve the originally recorded calibration and checkpoint on replay.
             save_start({**row, "perturbation": frozen if frozen is not None else plan})
         else:
             if frozen is not None:
                 row.pop("perturbation")
                 save_start(row)
+            stage = "simulation"
             result = simulate(case, controller, compute_tracking)
         stage = "artifacts"
-        trajectory = result["traj"]
-        np.savez_compressed(output / "traj.npz", **trajectory)
-        manifest["artifact_sha256"]["traj.npz"] = sha256(output / "traj.npz")
-        manifest["initial_state"] = case.initial_state
-        if case.initial_state is not None and "position_error_m" in case.initial_state:
-            for key in ("position_error_m", "x0_margin_m"):
-                manifest[key] = case.initial_state[key]
-        manifest["termination"] = {
-            "mode": case.sp.termination,
-            "reason": result["termination_reason"],
-            "duration_s": float(trajectory["t"][-1]),
-            "first_goal_entry_s": result["t_reach_s"],
-            "final_distance_m": result["final_dist_m"],
-            "final_state": {"q_rad": trajectory["Q"][-1], "qd_rad_s": trajectory["QD"][-1],
-                            "tcp_m": trajectory["P"][-1]},
-        }
-        if result["termination_reason"] == "goal_settled":
-            window = slice(-case.sp.goal_settle_steps - 1, None)
-            manifest["termination"].update(
-                hold_window_start_s=float(trajectory["t"][window][0]),
-                hold_window_max_abs_qdot_rad_s=float(np.abs(trajectory["QD"][window]).max()),
-            )
-        write_json(output / "controller.json", {k: v for k, v in result.items() if k != "traj"})
-        manifest["artifact_sha256"]["controller.json"] = sha256(output / "controller.json")
+        _write_rollout(output, manifest, case, result)
         stage = "evaluation"
         if compute_tracking:
             metrics = evaluate_saved_run(output, manifest, tracking=result.get("tracking"))
@@ -478,8 +511,6 @@ def run_single(cfg, output, *, hashes=None, command_line=None, start_id=None,
     except BaseException as exc:
         if case is not None and case.initial_state is not None:
             manifest["initial_state"] = case.initial_state
-        elif stage == "simulation":
-            stage = "controller_initialization"
         manifest.update(
             status="incomplete" if isinstance(exc, (KeyboardInterrupt, SystemExit)) else "error",
             error=f"{type(exc).__name__}: {exc}",
@@ -489,7 +520,7 @@ def run_single(cfg, output, *, hashes=None, command_line=None, start_id=None,
         if stage in ("start_ik", "approach"):
             manifest.setdefault("initialization_status", "error")
         write_json(output / "manifest.json", manifest)
-        (output / "error.txt").write_text(traceback.format_exc())
+        write_text(output / "error.txt", traceback.format_exc())
         if isinstance(exc, (KeyboardInterrupt, SystemExit)):
             raise
         print(f"Run failed; details in {output / 'error.txt'}", file=sys.stderr)

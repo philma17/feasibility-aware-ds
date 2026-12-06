@@ -7,3 +7,4 @@ pandas==3.0.6
 PyYAML==6.0.3
 pyLasaDataset==0.2.1
 matplotlib==3.11.2
+defusedxml==0.7.1

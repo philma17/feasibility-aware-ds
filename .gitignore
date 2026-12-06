@@ -5,6 +5,9 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 
+# Local Desloppify state
+.desloppify/
+
 # Checkpoints and demonstration data are provisioned locally.
 data/
 *.pth
@@ -27,3 +30,5 @@ htmlcov/
 /docs/
 /tests/*
 !/tests/test_starts.py
+!/tests/test_run_artifacts.py
+!/tests/test_checkpoint.py

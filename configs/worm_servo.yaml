@@ -15,7 +15,6 @@ sim:
     eps: 0.02
     lam_max: 0.05
     k_null: 0.0
-  clear_every: 10
 task:
   mode: pos
   plane:
@@ -82,7 +81,6 @@ pic:
     enabled: true
     d_q: 5.0
   torque_limit:
-    source: documented
     clip: true
   gravity_comp: nominal  # Selected MJCF before in-memory plant perturbations.
   joint_friction_feedforward:

@@ -10,15 +10,17 @@ from itertools import groupby
 from operator import itemgetter
 from pathlib import Path
 import re
+import sys
 import traceback
 
 import numpy as np
 import yaml
 
 from evaluation.aggregate import aggregate
-from evaluation.run_artifacts import write_csv, write_json
+from evaluation.run_artifacts import write_csv, write_json, write_text
 from sim.ds import MULTISTART_DEFAULT, load_scenario, sample_starts
 from sim.pairs import comparison_configs, pairing_settings, plan_pair
+from sim.sim import sim_params
 from sim.starts import initialization_settings
 
 START_FIELDS = (
@@ -94,6 +96,7 @@ def plan_starts(cfg, count):
             "plotting.init_range must contain finite ordered bounds for every model axis"
         )
     seed = child["multistart"]["seed"]
+    ik_seed = sim_params(cfg).seed
     X0 = sample_starts(box, seed, count)
     P0 = scenario["emb"].to_world(X0)
     P0 = P0 + float(child["task"].get("out_of_plane_offset_m", 0)) * scenario["emb"].normal
@@ -104,7 +107,7 @@ def plan_starts(cfg, count):
             "start_index": i,
             "model": cfg["model"],
             "start_seed": seed,
-            "ik_seed": cfg["sim"]["seed"],
+            "ik_seed": ik_seed,
             "x0_n": x.tolist(),
             "tcp_start_m": p.tolist(),
             "q_start_rad": None,
@@ -139,17 +142,25 @@ def refresh_start(output, row):
 def record_setup_error(output, row, cfg, exc):
     directory = output / row["run_dir"]
     directory.mkdir(parents=True, exist_ok=True)
-    if (directory / "manifest.json").exists():
-        return
+    path = directory / "manifest.json"
     manifest = {key: row[key] for key in ("model", "robot", "start_id", "member", "pair_id")}
+    if path.is_file():
+        try:
+            saved = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            saved = None
+        if isinstance(saved, dict):
+            if saved.get("status") not in (None, "incomplete"):
+                return
+            manifest.update(saved)
     manifest.update(status="error", controller=cfg["controller"], failure_stage="run_setup",
                     error=f"{type(exc).__name__}: {exc}")
-    write_json(directory / "manifest.json", manifest)
-    (directory / "error.txt").write_text(traceback.format_exc(), encoding="utf-8")
+    write_json(path, manifest)
+    write_text(directory / "error.txt", traceback.format_exc())
 
 
 def run_batch(cfg, output, count, run_single, *, hashes, command_line, saved_rows=None, hash_inputs=None):
-    """Keep failed and unattempted starts in the same plan and final table."""
+    """Keep failed and unattempted starts in the plan. Robot pairs require hash_inputs."""
     comparison = lock = posture = None
     configs = {None: cfg}
     pairing = cfg.get("pairing")
@@ -178,19 +189,21 @@ def run_batch(cfg, output, count, run_single, *, hashes, command_line, saved_row
     robot_hashes = {cfg["robot"]: hashes}
     for variant in configs.values():
         if variant["robot"] not in robot_hashes:
+            if hash_inputs is None:
+                raise ValueError("A batch with multiple robots requires hash_inputs")
             robot_hashes[variant["robot"]] = hash_inputs(variant)
     output = Path(output)
-    if output.exists():
-        # No resume path: reusing a directory could mix different experiments.
-        raise ValueError(f"Output directory already exists: {output}")
-    output.mkdir(parents=True, exist_ok=False)
+    try:
+        output.mkdir(parents=True, exist_ok=False)
+    except FileExistsError:
+        print(f"Output directory already exists: {output}", file=sys.stderr)
+        return 2
     starts = output / "starts.csv"
     # Persist the full plan first so interrupted batches retain unattempted starts.
     write_csv(starts, START_FIELDS, rows)
-    (output / "batch_config.yaml").write_text(
-        yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8"
-    )
+    write_text(output / "batch_config.yaml", yaml.safe_dump(cfg, sort_keys=False))
     uses_start_ik = saved_rows is None and any(initialization_settings(c) is None for c in configs.values())
+    simulation = sim_params(cfg)
     report = {
         "status": "incomplete",
         "created_utc": datetime.now(timezone.utc).isoformat(),
@@ -202,8 +215,8 @@ def run_batch(cfg, output, count, run_single, *, hashes, command_line, saved_row
         "input_sha256": hashes,
         "sampling": "saved starts.json" if saved_rows is not None else "uniform plotting.init_range; source NumPy default_rng",
         "start_seed": rows[0]["start_seed"],
-        "ik_seed": cfg["sim"]["seed"] if uses_start_ik else None,
-        "ik_n_starts": cfg["sim"]["n_starts"] if uses_start_ik else 0,
+        "ik_seed": simulation.seed if uses_start_ik else None,
+        "ik_n_starts": simulation.n_starts if uses_start_ik else 0,
     }
     if comparison:
         report.update(comparison=comparison, sigma_gap=posture["min_sigma_gap"] if posture else None,

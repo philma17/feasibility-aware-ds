@@ -6,13 +6,17 @@ IEEE RA-L 1(1), 2016. [R] epfl-lasa/passive-ds-control reference implementation.
 
 from __future__ import annotations
 from dataclasses import dataclass
+from typing import cast
 import mujoco
 import numpy as np
 from sim.ds import check_dims, ideal_rollout
-from sim.robot import rot_error, plane_component, gravity_torque, scaled_sigma_min, TAU_MAX_DOC
+from sim.kinematics import rot_error, plane_component, task_spectrum
+from sim.plant import gravity_torque
+from sim.robot_models import TAU_MAX_DOC
 from sim.sim import Case, execute_intervals, first_contact_at, goal_stop
 from evaluation.metrics import peak_torque_ratio, tracking_metrics
-from . import Command
+from . import Command, ControllerResult, joint_limit_report
+from .pic_config import PICParams, PICSettings
 from sim.disturbance import TCPForceEnvironment
 
 
@@ -119,43 +123,6 @@ def damping_matrix(Q: np.ndarray, lam) -> np.ndarray:
     return Q * np.asarray(lam, float) @ Q.T
 
 
-@dataclass
-class PICParams:
-    lam: tuple = (20.0, 200.0, 200.0)
-    s_max: float = 10.0
-    s0: float = 10.0
-    delta_s_frac: float = 0.1
-    delta_z: float = 0.01
-    eta: float = 1e-06
-    step: str = "quintic"
-    decomposition: str = "none"
-
-    def validate(self) -> None:
-        if len(self.lam) != 3 or min(self.lam) < 0:
-            raise ValueError("lambda must be 3 non-negative values")
-        if not 0.0 < self.s0 <= self.s_max:
-            raise ValueError(f"need 0 < s0 <= s_max, got s0={self.s0}, s_max={self.s_max}")
-        if self.decomposition != "none":
-            raise NotImplementedError(
-                f"decomposition '{self.decomposition}' is not implemented in this step; only 'none' (f_C = 0, f_R = f)"
-            )
-
-    @classmethod
-    def from_cfg(cls, c: dict) -> "PICParams":
-        p = cls(
-            lam=tuple((float(x) for x in c["lambda"])),
-            s_max=float(c["s_max"]),
-            s0=float(c["s0"]),
-            delta_s_frac=float(c["delta_s_frac"]),
-            delta_z=float(c["delta_z"]),
-            eta=float(c["eta"]),
-            step=str(c["step"]),
-            decomposition=str(c["decomposition"]),
-        )
-        p.validate()
-        return p
-
-
 class PICController:
     """PIC-DS force law and energy tank in task space. State: tank level s and damping basis."""
 
@@ -177,14 +144,12 @@ class PICController:
         Q = self.basis.update(f)
         D = damping_matrix(Q, p.lam)
         lam1 = p.lam[0]
-        f_C = np.zeros_like(f)
-        f_R = f
-        z = float(xd @ f_R)
+        z = float(xd @ f)
         s = self.s
         beta_R = float(cp.beta_R(z, s))
         beta_s = float(cp.beta_s(z, s))
         alpha = float(cp.alpha(s))
-        F = -D @ xd + lam1 * (f_C + beta_R * f_R)
+        F = -D @ xd + lam1 * (beta_R * f)
         p_diss = float(xd @ D @ xd)
         sdot = alpha * p_diss - beta_s * lam1 * z
         s_new = s + sdot * dt
@@ -327,10 +292,7 @@ def _run_source(
         "sigma_min_task",
     )
     S = {k: np.zeros(N + 1) for k in sc_keys}
-    task_rank = np.empty(N + 1, dtype=int) if case.cfg.get("diagnostics") else None
-    old_flags = int(m.opt.disableflags)
-    # Disable MJCF position servos so they cannot add torque to PIC's direct input.
-    m.opt.disableflags = old_flags | int(mujoco.mjtDisableBit.mjDSBL_ACTUATION)
+    task_rank = np.empty(N + 1, dtype=int) if case.diagnostics else None
     tmp = np.zeros(m.nv)
     first_contact = None
     R_ref = None
@@ -357,19 +319,17 @@ def _run_source(
             e_rot = rot_error(R, R_ref)
             J_task = J6 if orient is not None else Jp
         diagnostic_rows = emb.E.T @ Jp if case.position_mode == "xy" else J_task
-        sigma = scaled_sigma_min(diagnostic_rows, sp.sigma_rotation_length_m, with_rank=task_rank is not None)
-        if task_rank is None:
-            S["sigma_min_task"][k] = sigma
-        else:
-            S["sigma_min_task"][k], task_rank[k] = sigma
+        S["sigma_min_task"][k], rank = task_spectrum(diagnostic_rows, sp.sigma_rotation_length_m)
+        if task_rank is not None:
+            task_rank[k] = rank
         S["ori_err"][k] = float(np.linalg.norm(e_rot))
         L["OMEGA"][k] = omega
         if orient is not None and orient.mode in ("hold", "axis5"):
             S["E_rot"][k] = 0.5 * orient.K_r * float(e_rot @ e_rot)
-        x_n, dp = emb.to_plane(p)
+        x_n, dp = emb.world_to_model_with_offset(p)
         # Feedback evaluates the DS at the measured TCP, not along the ideal rollout.
         if use_f:
-            f = v_peak * emb.vel_to_world(ds.f_n(x_n))
+            f = v_peak * emb.rotate_velocity_to_world(ds.f_n(x_n))
             if case.position_mode == "xy":
                 f = plane_component(f, emb)
             else:
@@ -417,8 +377,11 @@ def _run_source(
             raise FloatingPointError(f"non-finite qpos at step {k}")
 
     stop = goal_stop(sp, L["P"], goal, radius, ideal=P_id, velocity=L["XD"])
+    old_flags = int(m.opt.disableflags)
     try:
-        last = execute_intervals(
+        # Disable MJCF position servos during PIC's direct torque control.
+        m.opt.disableflags = old_flags | int(mujoco.mjtDisableBit.mjDSBL_ACTUATION)
+        end, _, reason = execute_intervals(
             m,
             d,
             N,
@@ -432,8 +395,7 @@ def _run_source(
     finally:
         m.opt.disableflags = old_flags
         d.qfrc_applied[:] = 0.0
-    end = N if stop is None else last[0]
-    reason = "time_limit" if stop is None else last[2] or "time_limit"
+    reason = reason or "time_limit"
     ideal_full = P_id if sp.termination != "time_limit" else None
     if end < N:
         states = slice(end + 1)
@@ -460,8 +422,6 @@ def _run_source(
     # Terminal command rows are padding; only N intervals actually apply torque.
     TC, TA = (L["TAU_CMD"][:N], L["TAU_APP"][:N])
     clipped = np.abs(TC) > tau_lim + 1e-12
-    pos_exc = np.maximum(robot.q_min - Q, Q - robot.q_max)
-    vel_ratio = np.abs(QD) / robot.qd_max
     W = S["KE"] + S["s"] + S["E_rot"]
     dW = W[1:] - W[:-1] - S["P_ext"][:-1] * dt
     res = {
@@ -516,10 +476,7 @@ def _run_source(
             "n_clip_steps": int(np.sum(np.any(clipped, axis=1))),
             "n_clip_per_joint": np.sum(clipped, axis=0).tolist(),
         },
-        "n_pos_limit_viol_steps": int(np.sum(np.any(pos_exc > 0, axis=1))),
-        "max_pos_limit_exceed_rad": float(max(0.0, pos_exc.max())),
-        "n_vel_limit_viol_steps": int(np.sum(np.any(vel_ratio > 1.0, axis=1))),
-        "max_vel_ratio": float(vel_ratio.max()),
+        **joint_limit_report(robot, Q, QD),
         "min_limit_margin_pct": float(min((robot.limit_margin_pct(qq).min() for qq in Q))),
         "null_dim_min_max": [int(S["null_dim"][:N].min()), int(S["null_dim"][:N].max())] if N else None,
         "first_contact": first_contact,
@@ -567,13 +524,13 @@ def _run_source(
         "xd": L["XD"],
         "F": L["F"],
         "F_ext": L["F_ext"],
-        "tau_cmd": L["TAU_CMD"],
-        "tau_applied": L["TAU_APP"],
+        "tau_cmd": TC,
+        "tau_applied": TA,
         "tau_grav": L["TAU_G"],
         "tau_limit": tau_lim,
         "dist_goal": dist,
         "dW": dW,
-        "qacc": L["QACC"],
+        "qacc": L["QACC"][:N],
         "omega": L["OMEGA"],
         "tau_rot": L["TAU_ROT"],
         **S,
@@ -592,30 +549,23 @@ def _run_source(
 
 
 def validate_config(cfg):
-    pc = cfg["pic"]
-    PICParams.from_cfg(pc)
-    for value, label in (
-        (pc["use_f"], "pic.use_f"),
-        (pc["torque_limit"]["clip"], "pic.torque_limit.clip"),
-        (pc["null_space"]["enabled"], "pic.null_space.enabled"),
-    ):
-        if not isinstance(value, bool):
-            raise ValueError(f"{label} must be a boolean")
+    PICSettings.from_cfg(cfg["pic"])
 
 
-def run(case, *, compute_tracking: bool = True):
-    """Configure the source PIC path from one resolved experiment."""
-    pc = case.cfg["pic"]
-    null = pc["null_space"]
-    pulses = case.cfg["disturbance"]["pulses"] if case.cfg["disturbance"]["enabled"] else []
-    return _run_source(
+def run(case: Case, *, compute_tracking: bool = True, log_recovery: bool = False) -> ControllerResult:
+    """Run PIC, which already logs recovery signals, with optional tracking metrics."""
+    settings = case.pic_settings
+    if settings is None:
+        raise ValueError("PIC settings are required to run the PIC controller")
+    result = _run_source(
         case,
-        PICParams.from_cfg(pc),
-        null_d_q=float(null["d_q"]) if null["enabled"] else 0.0,
-        clip=pc["torque_limit"]["clip"],
-        pulses=pulses,
-        use_f=pc["use_f"],
-        gravity_comp=pc["gravity_comp"],
-        joint_friction_feedforward=pc["joint_friction_feedforward"],
+        settings.params,
+        null_d_q=settings.null_d_q,
+        clip=settings.clip,
+        pulses=case.pulses,
+        use_f=settings.use_f,
+        gravity_comp=settings.gravity_comp,
+        joint_friction_feedforward=settings.joint_friction_feedforward,
         compute_tracking=compute_tracking,
     )
+    return cast(ControllerResult, result)

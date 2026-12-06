@@ -1,18 +1,21 @@
 """PTH vector fields, source normalization, embeddings, and ideal Euler rollout."""
 
 from __future__ import annotations
+
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-import importlib.util
+from pickle import UnpicklingError
+from threading import Lock
+from typing import TypedDict
 import json
-import sys
 import numpy as np
-import pandas as pd
 import yaml
 from scipy.io import loadmat
-from evaluation.metrics import UnsafeSet
+from sim.geometry import UnsafeSet, model_to_world, world_to_model
 
 ROOT = Path(__file__).resolve().parents[1]
+_CHECKPOINT_LOAD_LOCK = Lock()
 
 
 def input_path(path):
@@ -26,16 +29,23 @@ def model_catalog(path="configs/models.yaml"):
 
 
 def load_torch_reference(path):
-    """Load trusted local pickled classes using the vendored S2NNDS adapter."""
+    """Read a legacy S2NNDS module using PyTorch's restricted unpickler."""
     import torch
+    from vendor.S2NNDS import NNModels
 
-    adapter = ROOT / "vendor/S2NNDS/NNModels.py"
-    spec = importlib.util.spec_from_file_location("NNModels", adapter)
-    module = importlib.util.module_from_spec(spec)
-    # Pickled checkpoints resolve their original classes by this exact module name.
-    sys.modules["NNModels"] = module
-    spec.loader.exec_module(module)
-    model = torch.load(path, map_location="cpu", weights_only=False)
+    network_classes = (NNModels.DyanmicsNet, NNModels.BarrierNet, NNModels.LyapunovNet)
+    adapter_classes = (*network_classes, NNModels.SineActivation)
+    layers = (torch.nn.ModuleList, torch.nn.Linear, torch.nn.Tanh, torch.nn.ReLU,
+              torch.nn.ELU, torch.nn.Softplus)
+    # Historical checkpoints recorded the adapter as the top-level NNModels module.
+    aliases = [(cls, f"NNModels.{cls.__name__}") for cls in adapter_classes]
+    with _CHECKPOINT_LOAD_LOCK, torch.serialization.safe_globals([*adapter_classes, *aliases, *layers]):
+        try:
+            model = torch.load(path, map_location="cpu", weights_only=True)
+        except (UnpicklingError, RuntimeError) as exc:
+            raise ValueError(f"Cannot load S2NNDS checkpoint {path}: {exc}") from exc
+    if not isinstance(model, network_classes):
+        raise ValueError(f"Expected an S2NNDS network in checkpoint {path}")
     model.eval()
     return model
 
@@ -93,9 +103,6 @@ class LearnedDS:
     def f_n(self, x_n: np.ndarray) -> np.ndarray:
         return self.f(np.asarray(x_n, float).reshape(1, -1))[0]
 
-    def rollout_ideal(self, x0_n, dt: float, n_steps: int) -> np.ndarray:
-        return ideal_rollout(self, x0_n, dt, n_steps)
-
 
 @dataclass(frozen=True)
 class LasaScaling:
@@ -103,7 +110,7 @@ class LasaScaling:
     ps_mm: float
     vs_mm_s: float
     x0_n: np.ndarray
-    demos_n: list = field(repr=False)
+    demos_n: list[np.ndarray] = field(repr=False)
     dt_demo: float = 0.0
 
 
@@ -136,6 +143,8 @@ def shape_scaling(dataset: str, name: str, package) -> LasaScaling:
     cfg = json.loads(input_path(package["metadata"]).read_text())
     pos, vel = ([], [])
     if dataset == "2D_Shapes":
+        import pandas as pd
+
         sub = cfg["hyperparameters"].get("subsample", 10)
         for demo in demo_files(package):
             df = pd.read_csv(input_path(demo))
@@ -145,9 +154,7 @@ def shape_scaling(dataset: str, name: str, package) -> LasaScaling:
             vel.append(v)
         dt = 0.01
     elif dataset == "3D_Shapes":
-        import scipy.io
-
-        mat = scipy.io.loadmat(input_path(package["demos"][0]))
+        mat = loadmat(input_path(package["demos"][0]))
         for traj in np.squeeze(mat["data"]):
             p, v = (traj[:3, :], traj[3:, :])
             pos.append(p - p[:, -1:])
@@ -174,27 +181,40 @@ class PlanarEmbedding:
     anchor_n: np.ndarray
 
     def __post_init__(self):
-        self.origin = np.asarray(self.origin, float)
-        self.e1 = np.asarray(self.e1, float) / np.linalg.norm(self.e1)
-        e2 = np.asarray(self.e2, float)
+        self.L = _embedding_scale(self.L)
+        self.origin = _embedding_vector(self.origin, 3, "origin")
+        e1 = _embedding_vector(self.e1, 3, "plane.e1")
+        e2 = _embedding_vector(self.e2, 3, "plane.e2")
+        e1_length = np.linalg.norm(e1)
+        if e1_length == 0 or not np.isfinite(e1_length):
+            raise ValueError("Embedding plane.e1 must have a finite, nonzero length")
+        self.e1 = e1 / e1_length
         # Orthonormal axes keep L as the only spatial scale.
-        e2 = e2 - e2 @ self.e1 * self.e1
-        self.e2 = e2 / np.linalg.norm(e2)
+        perpendicular = e2 - e2 @ self.e1 * self.e1
+        perpendicular_length = np.linalg.norm(perpendicular)
+        if not np.isfinite(perpendicular_length) or perpendicular_length <= np.finfo(float).eps * np.linalg.norm(e2):
+            raise ValueError("Embedding plane axes must be linearly independent")
+        self.e2 = perpendicular / perpendicular_length
         self.normal = np.cross(self.e1, self.e2)
-        self.anchor_n = np.asarray(self.anchor_n, float)
+        self.anchor_n = _embedding_vector(self.anchor_n, 2, "anchor")
         self.E = np.stack([self.e1, self.e2], axis=1)
 
     def to_world(self, x_n: np.ndarray) -> np.ndarray:
         x_n = np.asarray(x_n, float)
         return self.origin + self.L * ((x_n - self.anchor_n) @ self.E.T)
 
-    def to_plane(self, p: np.ndarray):
+    def world_to_model_with_offset(self, p: np.ndarray):
+        """Project world points to normalized coordinates and return signed plane offsets in metres."""
         d = np.asarray(p, float) - self.origin
         x_n = d @ self.E / self.L + self.anchor_n
         return (x_n, d @ self.normal)
 
-    def vel_to_world(self, v2: np.ndarray) -> np.ndarray:
+    def rotate_velocity_to_world(self, v2: np.ndarray) -> np.ndarray:
+        """Rotate planar velocity components into world axes without multiplying by L."""
         return np.asarray(v2, float) @ self.E.T
+
+    to_plane = world_to_model_with_offset
+    vel_to_world = rotate_velocity_to_world
 
 
 class SpatialEmbedding:
@@ -206,25 +226,40 @@ class SpatialEmbedding:
             raise ValueError(f"spatial axes must be 3x3, got {A.shape}")
         if not np.allclose(A.T @ A, np.eye(3), atol=1e-09):
             raise ValueError("spatial axes must be orthonormal (distances are scaled by L only)")
-        if L <= 0:
-            raise ValueError("L must be > 0")
-        self.origin = np.asarray(origin, float).reshape(3)
+        self.origin = _embedding_vector(origin, 3, "origin")
         self.E = A
-        self.L = float(L)
-        self.anchor_n = np.asarray(anchor_n, float).reshape(3)
+        self.L = _embedding_scale(L)
+        self.anchor_n = _embedding_vector(anchor_n, 3, "anchor")
         self.normal = np.zeros(3)
 
     def to_world(self, x_n):
         return self.origin + self.L * ((np.asarray(x_n, float) - self.anchor_n) @ self.E.T)
 
-    def to_plane(self, p):
-        """Name kept for interface compatibility with PlanarEmbedding: exact inverse, no
-        projection. Returns (x_n, 0.0)."""
+    def world_to_model_with_offset(self, p):
+        """Invert the spatial embedding and return a zero plane offset."""
         d = np.asarray(p, float) - self.origin
         return (d @ self.E / self.L + self.anchor_n, 0.0)
 
-    def vel_to_world(self, v_n):
+    def rotate_velocity_to_world(self, v_n):
+        """Rotate velocity components into world axes without multiplying by L."""
         return np.asarray(v_n, float) @ self.E.T
+
+    to_plane = world_to_model_with_offset
+    vel_to_world = rotate_velocity_to_world
+
+
+def _embedding_scale(value) -> float:
+    scale = float(value)
+    if not np.isfinite(scale) or scale <= 0:
+        raise ValueError("Embedding L must be finite and positive")
+    return scale
+
+
+def _embedding_vector(value, dimension: int, name: str) -> np.ndarray:
+    vector = np.asarray(value, float)
+    if vector.size != dimension or not np.isfinite(vector).all():
+        raise ValueError(f"Embedding {name} must contain {dimension} finite coordinates")
+    return vector.reshape(dimension)
 
 
 def make_embedding(dim: int, center, L: float, plane=None, axes=None, anchor=None):
@@ -264,8 +299,6 @@ def ideal_rollout(ds, x0_n, dt: float, n_steps: int) -> np.ndarray:
 
 def restart_ideal(ds, embedding, point, dt, n_steps):
     """Restart the ideal DS from the model coordinates of the measured TCP."""
-    from evaluation.barrier import model_to_world, world_to_model
-
     x0 = world_to_model(np.asarray(point)[None], embedding)[0]
     return model_to_world(ideal_rollout(ds, x0, dt, n_steps), embedding), x0
 
@@ -287,7 +320,26 @@ def sample_starts(box, seed, n_starts):
     )
 
 
-def load_scenario(cfg: dict) -> dict:
+class Scenario(TypedDict):
+    package: dict
+    ds: LearnedDS
+    sc: LasaScaling
+    dim: int
+    x0: np.ndarray
+    start_label: str
+    emb: PlanarEmbedding | SpatialEmbedding
+    unsafe: UnsafeSet | None
+    unsafe_info: dict[str, object]
+    obstacle_level: Callable[[np.ndarray], np.ndarray] | None
+    s2nnds_config: str | None
+    domain: np.ndarray | None
+    init_box: np.ndarray | None
+    warnings: list[str]
+    dataset: str
+    shape: str
+
+
+def load_scenario(cfg: dict) -> Scenario:
     package = model_catalog(cfg["model_catalog"])[cfg["model"]]
     if not package["selectable"]:
         raise ValueError(package["reason"])

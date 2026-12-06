@@ -8,8 +8,8 @@ import argparse
 from decimal import Decimal
 from pathlib import Path
 import re
-import xml.etree.ElementTree as ET
 
+from defusedxml import ElementTree as ET
 import mujoco
 import numpy as np
 
@@ -59,7 +59,7 @@ def fixed_xml(source, model, name, locked):
             # Rotate about the hinge anchor, which need not be the body origin.
             pos = model.body_pos[bid] + original_rotation @ (anchor - matrix.reshape(3, 3) @ anchor)
 
-            def transform(match):
+            def transform(match, pos=pos, quat=quat):
                 body = ET.fromstring(match[0] + "</body>")
                 body.set("pos", " ".join(format(v, ".17g") for v in pos))
                 body.set("quat", " ".join(format(v, ".17g") for v in quat))
@@ -107,6 +107,34 @@ def generated_models():
     return variants
 
 
+def matches_generated_xml(actual, expected):
+    """Allow floating-point roundoff in generated MuJoCo body poses."""
+    body_tag = re.compile(r"(<body\b[^>]*>)")
+    actual_parts = body_tag.split(actual)
+    expected_parts = body_tag.split(expected)
+    if len(actual_parts) != len(expected_parts):
+        return False
+    for index, (actual_part, expected_part) in enumerate(zip(actual_parts, expected_parts, strict=True)):
+        if actual_part == expected_part:
+            continue
+        if index % 2 == 0:
+            return False
+        actual_attributes = ET.fromstring(actual_part + "</body>").attrib
+        expected_attributes = ET.fromstring(expected_part + "</body>").attrib
+        if actual_attributes.keys() != expected_attributes.keys():
+            return False
+        for key, value in actual_attributes.items():
+            if value == expected_attributes[key]:
+                continue
+            if key not in ("pos", "quat"):
+                return False
+            observed = [float(part) for part in value.split()]
+            reference = [float(part) for part in expected_attributes[key].split()]
+            if len(observed) != len(reference) or not np.allclose(observed, reference, rtol=0, atol=5e-16):
+                return False
+    return True
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true")
@@ -114,7 +142,7 @@ def main():
     for filename, text in generated_models().items():
         path = MODEL_DIR / filename
         if args.check:
-            if not path.is_file() or path.read_text() != text:
+            if not path.is_file() or not matches_generated_xml(path.read_text(encoding="utf-8"), text):
                 raise ValueError(f"Generated MJCF differs: {path}")
         else:
             path.write_text(text)

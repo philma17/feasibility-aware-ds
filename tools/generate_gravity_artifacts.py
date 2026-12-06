@@ -106,11 +106,6 @@ def _gravity_at_config_starts(name, locks):
             except StartUnavailable:
                 unavailable.append(identifier)
                 continue
-            except RuntimeError as exc:
-                if not str(exc).startswith("start IK did not converge"):
-                    raise
-                unavailable.append(identifier)
-                continue
             problem = case.starts or StartProblem(case, identifier)
             if problem.valid_candidate(case.q_start):
                 torques[identifier] = np.abs(gravity_torque(case.robot, case.q_start))

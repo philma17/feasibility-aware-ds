@@ -7,6 +7,12 @@ import json
 from pathlib import Path
 
 import numpy as np
+
+from sim.ds import input_path, load_torch_reference, model_catalog
+from sim.trajectory import point_to_polyline
+from sim.geometry import (
+    box_clearance, domain_box, model_to_world as model_to_world, world_to_model,
+)
 from evaluation.run_artifacts import read_config, read_trajectory, sha256 as file_sha256
 
 
@@ -25,8 +31,6 @@ def recorded_model_hashes(run_dir, manifest):
 
 def saved_model_inputs(run_dir, manifest):
     """Resolve catalog inputs only if they still match the recorded model hashes."""
-    from sim.ds import input_path, model_catalog
-
     cfg = read_config(run_dir, manifest)
     hashes, _ = recorded_model_hashes(run_dir, manifest)
     catalog = cfg["model_catalog"]
@@ -41,44 +45,8 @@ def saved_model_inputs(run_dir, manifest):
     return cfg, package, spec
 
 
-def model_to_world(points, embedding):
-    """Use the run's effective embedding, as in LfD_sim/pic/plots.py::to_world."""
-    return np.asarray(embedding["origin"]) + embedding["L_m"] * (
-        (np.asarray(points) - np.asarray(embedding["anchor_n"])) @ np.asarray(embedding["axes"]).T
-    )
-
-
-def world_to_model(points, embedding):
-    """Invert the logged planar or spatial embedding without changing normalization."""
-    axes = np.asarray(embedding["axes"], float)
-    scale = float(embedding["L_m"])
-    if axes.shape not in ((3, 2), (3, 3)) or scale <= 0 or not np.isfinite(scale):
-        raise ValueError("Expected a finite planar or spatial embedding with positive L_m")
-    if not np.allclose(axes.T @ axes, np.eye(axes.shape[1]), rtol=0, atol=1e-10):
-        raise ValueError("Embedding axes must be orthonormal")
-    return (
-        (np.asarray(points) - np.asarray(embedding["origin"])) @ axes / scale
-        + np.asarray(embedding["anchor_n"])
-    )
-
-
-def domain_box(spec):
-    """X is the closed model box from domain.range, independently of plotting.range."""
-    box = np.asarray(spec["domain"]["range"], float)
-    if (
-        box.ndim != 2
-        or box.shape[1] != 2
-        or not np.isfinite(box).all()
-        or np.any(box[:, 0] >= box[:, 1])
-    ):
-        raise ValueError("domain.range must contain finite increasing bounds")
-    return box
-
-
 def resolve_barrier_model(package, manifest, path=None, *, run_dir=None):
     """Require the Barrier checkpoint's sibling vector field to match the saved run."""
-    from sim.ds import input_path
-
     path = Path(path) if path else input_path(package["checkpoint"]).with_name("model_b.pth")
     if not path.is_file():
         raise ValueError("Barrier model missing; supply the matching local --barrier-model PATH")
@@ -96,8 +64,6 @@ def resolve_barrier_model(package, manifest, path=None, *, run_dir=None):
 @lru_cache(maxsize=4)
 def _barrier_model(path, digest):
     # Including the digest in the key prevents reuse after a checkpoint changes.
-    from sim.ds import load_torch_reference
-
     return load_torch_reference(path).cpu()
 
 
@@ -118,15 +84,6 @@ def barrier_values(path, points):
     if not np.isfinite(result).all():
         raise ValueError("Nonfinite barrier output")
     return result
-
-
-def box_clearance(points, box):
-    """Signed Euclidean distance to the box boundary in model coordinates."""
-    points, box = np.asarray(points), np.asarray(box)
-    lo, hi = box.T
-    gap = np.minimum(points - lo, hi - points).min(axis=-1)
-    outside = np.linalg.norm(points - np.clip(points, lo, hi), axis=-1)
-    return np.where(gap >= 0, gap, -outside)
 
 
 class RegionClearance:
@@ -163,9 +120,13 @@ class RegionClearance:
                 self.surface = cKDTree(points)
 
     def measure(self, points, *, with_barrier=True):
-        """Return distances in metres and a direct B evaluation for states in X."""
-        from evaluation.metrics import point_to_polyline
+        """Return signed box distance in metres, direct B, and signed B=0 distance.
 
+        Both barrier results are None when disabled or no checkpoint is available.
+        Outside X, B is NaN and its distance is positive infinity. Inside X without
+        a sampled boundary, distance is positive infinity for B<0 or negative
+        infinity for B>0. A sample with B=0 has zero barrier distance.
+        """
         box_m = self.scale * box_clearance(points, self.box)
         if not with_barrier or self.checkpoint is None:
             return box_m, None, None

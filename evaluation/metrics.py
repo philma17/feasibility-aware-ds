@@ -1,7 +1,16 @@
 """Tracking in task coordinates and clearance in the model domain."""
 
 from __future__ import annotations
+
+import json
+from pathlib import Path
+
 import numpy as np
+
+from evaluation.barrier import saved_model_inputs
+from evaluation.run_artifacts import read_config, read_trajectory, sha256
+from sim.geometry import UnsafeSet
+from sim.trajectory import arclength as arclength, point_to_polyline, pulse_interval, resample_arclength
 
 
 DIAGNOSTIC_METRICS = (
@@ -30,80 +39,6 @@ def peak_torque_ratio(torque, limits):
     ratios = np.zeros_like(magnitude, dtype=float)
     np.divide(magnitude, limits, out=ratios, where=~zero)
     return float(ratios.max())
-
-
-def arclength(P: np.ndarray) -> np.ndarray:
-    seg = np.linalg.norm(np.diff(P, axis=0), axis=1)
-    return np.concatenate([[0.0], np.cumsum(seg)])
-
-
-def resample_arclength(P: np.ndarray, n: int) -> np.ndarray:
-    """Sample n points uniformly in arc length, removing stationary segments."""
-    P = np.asarray(P, float)
-    s = arclength(P)
-    keep = np.concatenate([[True], np.diff(s) > 0])
-    P, s = (P[keep], s[keep])
-    if len(P) < 2:
-        return np.repeat(P[:1], n, axis=0)
-    t = np.linspace(0.0, s[-1], n)
-    return np.stack([np.interp(t, s, P[:, d]) for d in range(P.shape[1])], axis=1)
-
-
-def point_to_polyline(X: np.ndarray, P: np.ndarray, chunk: int = 512) -> np.ndarray:
-    if len(P) == 1:
-        return np.linalg.norm(X - P[0], axis=1)
-    if len(X) * len(P) > 1_000_000:
-        return _point_to_polyline_tree(np.asarray(X), np.asarray(P))
-    A, B = (P[:-1], P[1:])
-    AB = B - A
-    L2 = np.maximum(np.einsum("ij,ij->i", AB, AB), 1e-300)
-    out = np.empty(len(X))
-    for i in range(0, len(X), chunk):
-        x = X[i : i + chunk, None, :]
-        t = np.clip(np.einsum("kij,ij->ki", x - A[None], AB) / L2, 0.0, 1.0)
-        proj = A[None] + t[..., None] * AB[None]
-        out[i : i + chunk] = np.sqrt(np.min(np.sum((x - proj) ** 2, axis=2), axis=1))
-    return out
-
-
-def _point_to_polyline_tree(X, P):
-    """Exact segment distances with bounding-box pruning for long saved paths."""
-    from scipy.spatial import cKDTree
-
-    A, AB = P[:-1], np.diff(P, axis=0)
-    L2 = np.maximum(np.einsum("ij,ij->i", AB, AB), 1e-300)
-    # A nearest vertex supplies an upper bound, never a segment approximation.
-    _, nearest = cKDTree(P).query(X)
-    best = np.sum((X - P[nearest]) ** 2, axis=1)
-    scale = max(1.0, float(np.abs(P).max()), float(np.abs(X).max()))
-    eps = np.finfo(float).eps
-    slack = 64 * eps * (best + scale * np.sqrt(best) + eps * scale**2)
-
-    def visit(segments, queries):
-        lo = np.minimum(A[segments], P[segments + 1]).min(axis=0)
-        hi = np.maximum(A[segments], P[segments + 1]).max(axis=0)
-        delta = np.maximum(np.maximum(lo - X[queries], X[queries] - hi), 0)
-        queries = queries[np.sum(delta**2, axis=1) <= best[queries] + slack[queries]]
-        if not len(queries):
-            return
-        if len(segments) <= 32:
-            for offset in range(0, len(queries), 512):
-                ids = queries[offset : offset + 512]
-                d = X[ids, None] - A[segments]
-                t = np.clip(np.einsum("kij,ij->ki", d, AB[segments]) / L2[segments], 0, 1)
-                proj = A[segments] + t[..., None] * AB[segments]
-                distances = np.sum((X[ids, None] - proj) ** 2, axis=2)
-                best[ids] = np.minimum(best[ids], distances.min(axis=1))
-            return
-        centers = (A[segments] + P[segments + 1]) / 2
-        axis = np.argmax(np.ptp(centers, axis=0))
-        order = np.argsort(centers[:, axis], kind="stable")
-        middle = len(order) // 2
-        visit(segments[order[:middle]], queries)
-        visit(segments[order[middle:]], queries)
-
-    visit(np.arange(len(A)), np.arange(len(X)))
-    return np.sqrt(best)
 
 
 def chamfer(P: np.ndarray, Q: np.ndarray, n: int = 1000):
@@ -151,97 +86,15 @@ def dtw_mean(P: np.ndarray, Q: np.ndarray, n: int = 400) -> float:
     return float(Cp[n] / Kp[n])
 
 
-class UnsafeSet:
-
-    def __init__(self, spec: dict | None, dim: int):
-        self.spec = spec or {}
-        self.dim = dim
-        self.shape = self.spec.get("shape")
-        self.supported = False
-        self.reason = None
-        self.centers = self.radius = self.lo = self.hi = None
-        if not spec:
-            self.reason = "no 'unsafe' entry in the S2NNDS config"
-        elif self.shape == "Circle":
-            self.centers = np.asarray(spec["center"], float).reshape(-1, dim)
-            self.radius = float(spec["radius"])
-            self.supported = True
-        elif self.shape == "Rectangle":
-            rng = spec["range"]
-            if "unbounded" not in spec:
-                self.lo = np.array([rng[i][0] for i in range(dim)], float)
-                self.hi = np.array([rng[i][1] for i in range(dim)], float)
-                self.supported = True
-            elif dim == 2:
-                u, mm = (spec["unbounded"], spec["max_min"])
-                if u == "x" and mm == "min":
-                    self.lo, self.hi = ([rng[0][0], rng[1][0]], [100.0, rng[1][1]])
-                elif u == "x" and mm == "max":
-                    self.lo, self.hi = ([-100.0, rng[1][0]], [rng[0][0], rng[1][1]])
-                elif u == "y" and mm == "min":
-                    self.lo, self.hi = ([rng[0][0], rng[1][0]], [rng[0][1], 100.0])
-                elif u == "y" and mm == "max":
-                    self.lo, self.hi = ([rng[0][0], -100.0], [rng[0][1], rng[1][0]])
-                if self.lo is not None:
-                    self.lo, self.hi = (np.asarray(self.lo, float), np.asarray(self.hi, float))
-                    self.supported = True
-                else:
-                    self.reason = f"Rectangle variant unbounded={u}, max_min={mm} not known"
-            else:
-                self.reason = "unbounded Rectangle is only defined for 2D in S2NNDS"
-        elif self.shape == "Custom":
-            self.reason = "unsafe shape 'Custom' (level set of a config expression): clearance metric not implemented, obstacle safety NOT evaluated"
-        else:
-            self.reason = f"unsafe shape '{self.shape}' not supported"
-
-        # The two vendored custom level sets support membership, in dimensionless units.
-        self.level_set = self.signed_distance if self.supported else None
-        if self.shape == "Custom" and dim == 2:
-            expression = "".join(self.spec.get("function", "").split())
-            if expression == "(((x+0.3)/6)**2)**(1/3)+(((y-0.4)/3)**2)**(1/3)-0.15":
-                def level(points):
-                    x, y = points.T
-                    return (((x + 0.3) / 6)**2)**(1/3) + (((y - 0.4) / 3)**2)**(1/3) - 0.15
-                self.level_set = level
-            elif expression == "torch.max(torch.max(y,-4*x-0.8*y-1.6),-0.8*y+4*x+0.8)":
-                def level(points):
-                    x, y = points.T
-                    return np.maximum.reduce((y, -4*x - 0.8*y - 1.6, 4*x - 0.8*y + 0.8))
-                self.level_set = level
-
-    def signed_distance(self, X):
-        """X (N, dim) normalized -> (N,) signed distance in normalized units."""
-        X = np.atleast_2d(np.asarray(X, float))
-        if not self.supported:
-            raise RuntimeError(self.reason)
-        if self.shape == "Circle":
-            d = np.linalg.norm(X[:, None, :] - self.centers[None], axis=2) - self.radius
-            return d.min(axis=1)
-        q = np.maximum(self.lo - X, X - self.hi)
-        outside = np.linalg.norm(np.maximum(q, 0.0), axis=1)
-        inside = np.minimum(q.max(axis=1), 0.0)
-        return outside + inside
-
-    def describe(self) -> dict:
-        d = {"shape": self.shape, "supported": self.supported, "reason": self.reason}
-        if self.shape == "Circle" and self.supported:
-            d.update(
-                centers_n=self.centers.tolist(),
-                radius_n=self.radius,
-                geometry="sphere" if self.dim == 3 else "circle",
-            )
-        if self.shape == "Rectangle" and self.supported:
-            d.update(lo_n=self.lo.tolist(), hi_n=self.hi.tolist())
-        if self.shape == "Custom":
-            d["function"] = self.spec.get("function")
-        return d
-
-
 def tracking_metrics(
     P, P_id, goal, L, times, success_frac, origin, axes, *, window_radius_m=None,
     ideal_full=None, dt=None,
 ) -> tuple[dict, np.ndarray, np.ndarray]:
-    """Measure tracking in task coordinates, with RMS errors limited by ideal goal entry."""
+    """Measure task-coordinate tracking through ideal goal entry.
+
+    Supply the ideal sampling interval `dt` when the window can extend beyond
+    the measured timestamps.
+    """
     if times is None or len(times) != len(P):
         raise ValueError("Tracking requires one timestamp per trajectory sample")
     plane, ideal_plane = (P - origin) @ axes, (P_id - origin) @ axes
@@ -256,6 +109,8 @@ def tracking_metrics(
     ideal_reached = np.flatnonzero(np.linalg.norm(ideal_reference - goal, axis=1) < ideal_radius)
     window_end = ideal_reached[0] if len(ideal_reached) else len(ideal_reference) - 1
     complete = window_end < len(times)
+    if not complete and (dt is None or not np.isfinite(dt) or dt <= 0):
+        raise ValueError("An incomplete tracking window requires a finite, positive ideal dt")
     end_time = float(times[window_end]) if complete else float(window_end * dt)
     window = slice(0, window_end + 1)
     t_reach = float(times[reached[0]]) if len(reached) else None
@@ -291,7 +146,6 @@ def tracking_metrics(
 
 def perturbation_metrics(tr, manifest):
     """Compare the matched TCP control and both ideal references on their own windows."""
-    from sim.disturbance import pulse_interval
 
     plan = manifest["perturbation"]
     times = tr["t"]
@@ -349,6 +203,8 @@ def perturbation_metrics(tr, manifest):
 
 def diagnostic_metrics(tr, times, controller, servo_report):
     """Summarize measured states and executed intervals with their original definitions."""
+    if times.ndim != 1 or not times.size:
+        raise ValueError("Diagnostics require at least one timestamp in a one-dimensional array")
     n = len(times) - 1
     metrics = {}
     sigma = tr.get("sigma_min_task")
@@ -406,6 +262,8 @@ def summarize_trajectory(tr, cfg, manifest, tracking=None, *, window_radius_m=No
     """Evaluate logged samples using the coordinates and limits recorded by the producer."""
     metrics = {}
     times = tr.get("t")
+    if times is not None and (times.ndim != 1 or not times.size):
+        raise ValueError("Saved trajectory timestamps must be a nonempty one-dimensional array")
     n = len(times) - 1 if times is not None else None
     measured, ideal = tr.get("P"), tr.get("P_ideal")
     embedding = manifest.get("embedding")
@@ -500,36 +358,33 @@ def summarize_trajectory(tr, cfg, manifest, tracking=None, *, window_radius_m=No
 
 def evaluate_saved_run(directory, manifest=None, *, tracking=None, window_radius_m=None, diagnostics=False):
     """Compute derived metrics without constructing a live simulation case."""
-    import json
-    from pathlib import Path
-    from evaluation.run_artifacts import read_config, read_trajectory, sha256
-
     directory = Path(directory)
     if manifest is None:
         manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
     trajectory = read_trajectory(directory, manifest)
     cfg = read_config(directory, manifest)
     servo_report = None
+    notes = []
     if diagnostics or cfg.get("diagnostics"):
         servo_report = {}
         if cfg.get("controller", manifest.get("controller")) == "servo":
             path = directory / "controller.json"
             expected = manifest.get("artifact_sha256", {}).get(path.name)
             try:
-                if expected is None or sha256(path) == expected:
-                    saved = json.loads(path.read_text(encoding="utf-8"))
-                    if isinstance(saved, dict):
-                        servo_report = saved
-            except (OSError, ValueError):
-                pass  # Trajectory diagnostics remain available.
+                if expected is not None and sha256(path) != expected:
+                    raise ValueError("controller.json hash does not match the run")
+                saved = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(saved, dict):
+                    raise ValueError("controller.json must contain a JSON object")
+                servo_report = saved
+            except (OSError, ValueError) as exc:
+                notes.append(f"Saved servo controller diagnostics unavailable: {exc}")
     if "evaluation_inputs" not in manifest and ("config" in manifest or "input_sha256" in manifest):
-        from evaluation.barrier import saved_model_inputs
-
         try:
             _, _, spec = saved_model_inputs(directory, manifest)
-        except (OSError, KeyError, ValueError):
+        except (OSError, KeyError, ValueError) as exc:
             # Historical runs can still provide tracking and recorded clearance.
-            pass
+            notes.append(f"Saved model inputs unavailable for recomputing clearance: {exc}")
         else:
             unsafe = UnsafeSet(spec.get("unsafe"), len(manifest["embedding"]["anchor_n"]))
             manifest = {**manifest, "evaluation_inputs": {
@@ -537,5 +392,8 @@ def evaluate_saved_run(directory, manifest=None, *, tracking=None, window_radius
                 "unsafe": spec.get("unsafe"),
                 "clearance_status": unsafe.describe(),
             }}
-    return summarize_trajectory(trajectory, cfg, manifest, tracking, window_radius_m=window_radius_m,
-                                diagnostics=servo_report)
+    metrics = summarize_trajectory(trajectory, cfg, manifest, tracking, window_radius_m=window_radius_m,
+                                   diagnostics=servo_report)
+    if notes:
+        metrics["evaluation_notes"] = notes
+    return metrics

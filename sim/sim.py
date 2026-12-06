@@ -4,13 +4,16 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import mujoco
 import numpy as np
-from evaluation.metrics import resample_arclength
-from .ds import SPATIAL_DEFAULT, ideal_rollout, load_scenario, model_catalog
+from .trajectory import resample_arclength
+from .controllers.pic_config import PICSettings
+from .ds import (
+    SPATIAL_DEFAULT, LasaScaling, LearnedDS, PlanarEmbedding, Scenario, SpatialEmbedding,
+    ideal_rollout, load_scenario, model_catalog,
+)
 from .fr3_variants import MASS_VARIANTS
-from .starts import OUTSIDE_X0, StartProblem, StartUnavailable, initialization_settings, x0_margin_m
-from .robot import (
-    Robot,
-    ROBOTS,
+from .geometry import UnsafeSet
+from .starts import NO_IK, OUTSIDE_X0, StartProblem, StartUnavailable, initialization_settings, x0_margin_m
+from .kinematics import (
     IKParams,
     IKResult,
     Target,
@@ -18,12 +21,12 @@ from .robot import (
     multistart_ik,
     task_rows,
     task_sigma_min,
-    apply_plant,
     validate_position_mode,
-    orientation_params,
-    OrientParams,
     orientation_target,
 )
+from .plant import OrientParams, apply_plant, orientation_params
+from .robot import Robot
+from .robot_models import ROBOTS
 
 
 @dataclass
@@ -78,19 +81,19 @@ class Case:
 
     cfg: dict
     robot: Robot
-    ds: object
-    sc: object
-    sp: object
-    emb: object
+    ds: LearnedDS
+    sc: LasaScaling
+    sp: SimParams
+    emb: PlanarEmbedding | SpatialEmbedding
     tgt: Target
     x0_n: np.ndarray
+    scenario: Scenario
     q_start: np.ndarray | None = None
     ik: IKResult | None = None
     robot_nominal: Robot | None = None
     tau_limit: np.ndarray | None = None
     plant_report: dict | None = None
-    unsafe: object = None
-    scenario: dict | None = None
+    unsafe: UnsafeSet | None = None
     orient: OrientParams | None = None
     p0_world: np.ndarray | None = None
     position_mode: str = "xyz"
@@ -98,25 +101,33 @@ class Case:
     initial_state: dict | None = None
     qd_start: np.ndarray | None = None
     approach: dict | None = None
+    controller: str = "pic"
+    diagnostics: bool = False
+    pulses: tuple[dict, ...] = ()
+    disturbance_enabled: bool = False
+    pic_settings: PICSettings | None = None
+    orientation: str = "none"
+    orientation_config: dict = field(default_factory=dict)
+    requires_initial_set: bool = False
 
     def set_start(self, start_id, q, *, qd=None, start_row=None):
         self.q_start = np.asarray(q, float).copy()
         self.qd_start = np.zeros_like(self.q_start) if qd is None else np.asarray(qd, float).copy()
-        if self.cfg.get("failure_analysis") or "initialization" in self.cfg:
+        if self.requires_initial_set:
             problem = self.starts or StartProblem(self, start_id)
             p, _ = self.robot.fk(self.q_start)
-            x, _ = self.emb.to_plane(p)
+            x, _ = self.emb.world_to_model_with_offset(p)
             if not problem.in_initial_set(x):
-                row = problem.record(self.q_start, qd=self.qd_start) if start_row is None else dict(start_row)
+                row = problem.build_start_row(self.q_start, qd=self.qd_start) if start_row is None else dict(start_row)
                 row.update(status=OUTSIDE_X0, x0_margin_m=x0_margin_m(self.scenario, x))
                 raise StartUnavailable(row)
         StartProblem.check_static_hold(self, start_id, start_row)
-        if self.cfg["controller"] == "pic":
+        if self.controller == "pic":
             gain_q = self.q_start
             if start_row is not None and "orientation_gain_q_rad" in start_row:
                 gain_q = np.asarray(start_row["orientation_gain_q_rad"], float)
                 self.starts.from_angles(gain_q)
-            self.orient = orientation_params(self.robot, gain_q, self.cfg["task"])
+            self.orient = orientation_params(self.robot, gain_q, self.orientation_config)
 
     def observe_start(self, q, qd, tcp):
         """Capture state zero from the controller before it issues the first command."""
@@ -124,8 +135,8 @@ class Case:
         if not np.array_equal(q, self.q_start) or not np.array_equal(qd, expected_qd):
             raise ValueError("Controller did not initialize at the resolved start")
         state = {"q_rad": q.tolist(), "qd_rad_s": qd.tolist(), "tcp_m": tcp.tolist()}
-        if self.cfg.get("failure_analysis") or "initialization" in self.cfg:
-            x, _ = self.emb.to_plane(tcp)
+        if self.requires_initial_set:
+            x, _ = self.emb.world_to_model_with_offset(tcp)
             state.update(position_error_m=float(np.linalg.norm(self.p0_world - tcp)),
                          x0_margin_m=x0_margin_m(self.scenario, x))
         if self.starts is not None:
@@ -148,8 +159,9 @@ def prepare_case(
     plant = dict(cfg.get("plant") or {})
     if friction_scale is not None:
         plant["dof_frictionloss_scale"] = float(friction_scale)
-    if (plant.get("torque_limit_mode") == "headroom" and cfg["controller"] == "pic"
-            and not cfg["pic"]["torque_limit"]["clip"]):
+    controller = cfg["controller"]
+    pic_settings = PICSettings.from_cfg(cfg["pic"]) if controller == "pic" else None
+    if plant.get("torque_limit_mode") == "headroom" and pic_settings is not None and not pic_settings.clip:
         raise ValueError("headroom requires pic.torque_limit.clip=true")
     t = cfg["task"]
     fixed = t.get("fixed_joints_rad")
@@ -182,6 +194,7 @@ def prepare_case(
                 "task.out_of_plane_offset_m needs a 2D model (planar embedding); 3D models already use all three Cartesian components"
             )
         p0 = p0 + offset * emb.normal
+    disturbance = cfg.get("disturbance", {"enabled": False})
     return Case(
         cfg,
         robot,
@@ -199,6 +212,14 @@ def prepare_case(
         p0_world=np.asarray(p0, float).copy(),
         position_mode=position_mode,
         approach=approach,
+        controller=controller,
+        diagnostics=cfg.get("diagnostics", False),
+        pulses=tuple(disturbance["pulses"]) if disturbance["enabled"] else (),
+        disturbance_enabled=disturbance["enabled"],
+        pic_settings=pic_settings,
+        orientation=orient_mode,
+        orientation_config={key: t[key] for key in ("orientation", "orientation_gains", "R_des") if key in t},
+        requires_initial_set=bool(cfg.get("failure_analysis") or "initialization" in cfg),
     )
 
 
@@ -218,6 +239,11 @@ def replay_config(cfg, row):
 def build_case(cfg, friction_scale=None, *, start_id=None, start_row=None):
     if start_row is not None:
         cfg = replay_config(cfg, start_row)
+    return build_resolved_case(cfg, friction_scale, start_id=start_id, start_row=start_row)
+
+
+def build_resolved_case(cfg, friction_scale=None, *, start_id=None, start_row=None):
+    """Build from the effective configuration, which already incorporates any saved start."""
     case = prepare_case(cfg, friction_scale)
     if start_id is None:
         start = cfg["task"].get("start")
@@ -229,7 +255,7 @@ def build_case(cfg, friction_scale=None, *, start_id=None, start_row=None):
             return case
         ik = case.starts.solve() if start_row is None else case.starts.replay(start_row)
     else:
-        ik = _legacy_start(case)
+        ik = _legacy_start(case, start_id)
     if case.approach is None:
         case.ik = ik
     qd = None if start_row is None else start_row["qd_start_rad_s"]
@@ -272,7 +298,7 @@ def _check_placement_path(case, problem, n_waypoints, min_sigma, max_step):
 
 
 def search_placement(cfg):
-    """Try the YAML placements in order and return the first passing resolved config."""
+    """Return (first passing config or None, report of the tested placements)."""
     options = cfg["placement_search"]
     if not isinstance(options, dict) or set(options) - {
         "candidates", "min_sigma_min", "waypoints", "max_joint_step_rad",
@@ -325,7 +351,7 @@ def search_placement(cfg):
     return None, report
 
 
-def _legacy_start(case):
+def _legacy_start(case, start_id):
     t, name = case.cfg["task"], case.robot.spec.name
     robot, sp, p0, tgt = case.robot, case.sp, case.p0_world, case.tgt
     q_start = t.get("q_start_rad")
@@ -379,9 +405,11 @@ def _legacy_start(case):
         min_margin_pct=sp.start_min_margin_pct,
     )
     if not ikr.converged:
-        raise RuntimeError(
-            f"start IK did not converge (pos err {ikr.pos_err:.3e} m, ori err {ikr.ori_err:.3e} rad)"
-        )
+        problem = StartProblem(case, start_id)
+        row = problem.build_start_row(status=NO_IK)
+        row.update(ik_seed=sp.seed, start_criterion=sp.start_criterion,
+                   position_error_m=ikr.pos_err, orientation_error_rad=ikr.ori_err)
+        raise StartUnavailable(row)
     return ikr
 
 

@@ -92,7 +92,7 @@ def plan_pair(configs, start_id, comparison, posture):
         rows = {}
         for member, problem in problems.items():
             try:
-                rows[member] = problem.record(problem.solve().q)
+                rows[member] = problem.build_start_row(problem.solve().q)
             except StartUnavailable as exc:
                 rows[member] = exc.row
     elif comparison == "posture":
@@ -100,7 +100,7 @@ def plan_pair(configs, start_id, comparison, posture):
         try:
             result = nominal.solve(extra_starts=posture.get("extra_ik_starts", 0))
             rows = {
-                "nominal": nominal.record(result.q),
+                "nominal": nominal.build_start_row(result.q),
                 "lower_sigma": nominal.lower_sigma(
                     result, posture["min_sigma_gap"],
                     min_sigma_drop_fraction=posture.get("min_sigma_drop_fraction"),
@@ -124,9 +124,9 @@ def plan_pair(configs, start_id, comparison, posture):
         try:
             result = locked.solve(lambda q: free.valid_candidate(free_angles(q)))
             q_free = free.from_angles(free_angles(result.q)).q
-            rows = {"free": free.record(q_free), "locked": locked.record(result.q)}
+            rows = {"free": free.build_start_row(q_free), "locked": locked.build_start_row(result.q)}
         except StartUnavailable:
-            rows = {member: problem.record(status=NO_IK) for member, problem in problems.items()}
+            rows = {member: problem.build_start_row(status=NO_IK) for member, problem in problems.items()}
         for row in rows.values():
             row["prescribed_joints_rad"] = dict(locked.robot.spec.fixed_joints)
     pair_id = f"{comparison}_{start_id}"
